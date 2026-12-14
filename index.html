@@ -221,33 +221,11 @@
                 </div>
             </div>
 
-            <!-- Luck Factor Over Time Visualisation -->
-            <div class="bg-slate-900 border border-slate-700 p-5 rounded-lg space-y-3">
-                <div class="flex flex-wrap justify-between items-baseline gap-2">
-                    <div class="space-y-1">
-                        <h3 class="text-sm font-bold text-slate-200 uppercase font-mono tracking-wider">Overall Luck Factor Over Time</h3>
-                        <p class="text-[11px] text-slate-400 font-mono">Cumulative high-rarity luck factor (Legendary, Epic, Ultra Rare actual vs expected) across chronological pack openings. Dashed line = 100% expected baseline.</p>
-                    </div>
-                    <div class="flex items-center gap-2">
-                        <select id="luck-window-select" onchange="renderLuckTimelineCanvas(cachedAllPulls)" class="bg-slate-800 border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-100 font-mono focus:outline-none focus:border-emerald-500">
-                            <option value="cumulative" selected>Cumulative</option>
-                            <option value="20">20-Pack Rolling</option>
-                            <option value="50">50-Pack Rolling</option>
-                        </select>
-                        <span id="luck-timeline-summary" class="text-xs font-mono text-emerald-400"></span>
-                    </div>
-                </div>
-                <div class="relative h-[220px] w-full bg-slate-950/60 border border-slate-800 rounded p-2">
-                    <canvas id="luckTimelineCanvas" class="w-full h-full"></canvas>
-                    <div id="luckChartTooltip" class="absolute hidden pointer-events-none bg-slate-900 border border-slate-700 text-slate-100 text-[10px] font-mono px-2.5 py-1.5 rounded shadow-xl z-20 whitespace-nowrap"></div>
-                </div>
-            </div>
-
             <!-- Luck Breakdown by Pack Tier -->
             <div class="bg-slate-900 border border-slate-700 p-5 rounded-lg space-y-3">
                 <div>
                     <h3 class="text-sm font-bold text-slate-200 uppercase font-mono tracking-wider">Luck Breakdown by Pack Tier</h3>
-                    <p class="text-[11px] text-slate-400 font-mono">High-rarity luck compares Legendary, Epic and Ultra Rare pulls against the expected totals for each pack type.</p>
+                    <p class="text-[11px] text-slate-400 font-mono">Actual versus expected high-rarity drops (Legendary, Epic and Ultra Rare), grouped by pack type.</p>
                 </div>
                 <div class="overflow-x-auto">
                     <table class="w-full text-left text-xs text-slate-300">
@@ -262,10 +240,33 @@
                                 <th class="py-2.5 px-3 text-right">Avg Peak RQ</th>
                             </tr>
                         </thead>
-                        <tbody id="pack-tier-luck-body" class="divide-y divide-slate-800">
-                            <tr><td colspan="7" class="p-4 text-center text-slate-500">Calculating pack-tier statistics...</td></tr>
+                        <tbody id="pack-tier-luck-table-body" class="divide-y divide-slate-800">
+                            <tr><td colspan="7" class="p-4 text-center text-slate-500">Calculating pack-tier luck...</td></tr>
                         </tbody>
                     </table>
+                </div>
+            </div>
+
+            <!-- Luck Factor Over Time Visualisation -->
+            <div class="bg-slate-900 border border-slate-700 p-5 rounded-lg space-y-3">
+                <div class="flex flex-wrap justify-between items-baseline gap-2">
+                    <div class="space-y-1">
+                        <h3 class="text-sm font-bold text-slate-200 uppercase font-mono tracking-wider">Overall Luck Factor Over Time</h3>
+                        <p class="text-[11px] text-slate-400 font-mono">Cumulative high-rarity luck factor (Legendary, Epic, Ultra Rare actual vs expected) across chronological pack openings. Dashed line = 100% expected baseline.</p>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <label for="luck-window-select" class="text-[10px] text-slate-400 font-mono">WINDOW</label>
+                        <select id="luck-window-select" onchange="setLuckTimelineMode(this.value)" class="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-[10px] text-slate-100 font-mono focus:outline-none focus:border-emerald-500">
+                            <option value="cumulative" selected>Cumulative</option>
+                            <option value="rolling20">20-Pack Rolling</option>
+                            <option value="rolling50">50-Pack Rolling</option>
+                        </select>
+                        <span id="luck-timeline-summary" class="text-xs font-mono text-emerald-400"></span>
+                    </div>
+                </div>
+                <div class="relative h-[220px] w-full bg-slate-950/60 border border-slate-800 rounded p-2">
+                    <canvas id="luckTimelineCanvas" class="w-full h-full"></canvas>
+                    <div id="luckChartTooltip" class="absolute hidden pointer-events-none bg-slate-900 border border-slate-700 text-slate-100 text-[10px] font-mono px-2.5 py-1.5 rounded shadow-xl z-20 whitespace-nowrap"></div>
                 </div>
             </div>
 
@@ -625,7 +626,7 @@
 
             <div>
                 <label class="block text-xs text-slate-400 mb-1">Search & Replace Car</label>
-                <input type="text" id="edit-car-search" oninput="searchCarsForEdit()" onkeydown="handleEditCarSearchKeydown(event)" placeholder="Search car name..." autocomplete="off" class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500">
+                <input type="text" id="edit-car-search" oninput="searchCarsForEdit()" placeholder="Search car name..." class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500">
             </div>
 
             <div id="edit-car-results" class="max-h-40 overflow-y-auto space-y-1 bg-slate-900 border border-slate-700 rounded p-2 hidden"></div>
@@ -649,10 +650,12 @@
     <div id="edit-pack-modal" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm hidden flex items-center justify-center z-50 p-4">
         <div class="bg-slate-800 border border-slate-700 rounded-lg p-6 max-w-lg w-full space-y-4 shadow-2xl">
             <div class="flex justify-between items-center">
-                <h3 class="text-base font-bold text-slate-200">Edit Entire Pack Metadata</h3>
+                <div>
+                    <h3 class="text-base font-bold text-slate-200">Edit Entire Pack Metadata</h3>
+                    <p class="text-[11px] text-slate-400">Changes apply to every card in this pack.</p>
+                </div>
                 <button onclick="closeEditPackModal()" class="text-slate-400 hover:text-slate-200 font-bold text-lg">&times;</button>
             </div>
-            <p class="text-[11px] text-slate-400">Changes will apply to every card recorded in this pack. Individual car details will remain unchanged.</p>
             <div class="grid grid-cols-2 gap-3">
                 <div>
                     <label class="block text-xs text-slate-400 mb-1">Date Pulled</label>
@@ -660,30 +663,30 @@
                 </div>
                 <div class="relative custom-dropdown-container">
                     <label class="block text-xs text-slate-400 mb-1">Pack Type</label>
-                    <input type="text" id="pack-edit-pack-type" autocomplete="off" placeholder="Select or type..." class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500">
-                    <div id="pack-edit-pack-type-dropdown" class="custom-dropdown-list absolute left-0 right-0 top-full mt-1 bg-slate-900 border border-slate-700 rounded shadow-2xl max-h-60 overflow-y-auto hidden z-50"></div>
+                    <input type="text" id="pack-edit-type" autocomplete="off" placeholder="Select or type..." class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500">
+                    <div id="pack-edit-type-dropdown" class="custom-dropdown-list absolute left-0 right-0 top-full mt-1 bg-slate-900 border border-slate-700 rounded shadow-2xl max-h-56 overflow-y-auto hidden z-50"></div>
                 </div>
                 <div class="relative custom-dropdown-container">
                     <label class="block text-xs text-slate-400 mb-1">Obtained</label>
                     <input type="text" id="pack-edit-obtained" autocomplete="off" placeholder="Select or type..." class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500">
-                    <div id="pack-edit-obtained-dropdown" class="custom-dropdown-list absolute left-0 right-0 top-full mt-1 bg-slate-900 border border-slate-700 rounded shadow-2xl max-h-60 overflow-y-auto hidden z-50"></div>
+                    <div id="pack-edit-obtained-dropdown" class="custom-dropdown-list absolute left-0 right-0 top-full mt-1 bg-slate-900 border border-slate-700 rounded shadow-2xl max-h-56 overflow-y-auto hidden z-50"></div>
                 </div>
                 <div>
                     <label class="block text-xs text-slate-400 mb-1">Regular Pack?</label>
-                    <select id="pack-edit-regular" onchange="togglePackEditFlavourField()" class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500">
+                    <select id="pack-edit-regular" class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500">
                         <option value="Yes">Yes</option>
                         <option value="No">No</option>
                     </select>
                 </div>
-                <div id="pack-edit-flavour-container" class="col-span-2 relative custom-dropdown-container hidden">
+                <div id="pack-edit-flavour-container" class="col-span-2 hidden relative custom-dropdown-container">
                     <label class="block text-xs text-slate-400 mb-1">Collection / Flavour</label>
                     <input type="text" id="pack-edit-flavour" autocomplete="off" placeholder="e.g. GTI Collection" class="w-full bg-slate-900 border border-slate-700 rounded p-2 text-xs text-slate-100 focus:outline-none focus:border-emerald-500">
-                    <div id="pack-edit-flavour-dropdown" class="custom-dropdown-list absolute left-0 right-0 top-full mt-1 bg-slate-900 border border-slate-700 rounded shadow-2xl max-h-60 overflow-y-auto hidden z-50"></div>
+                    <div id="pack-edit-flavour-dropdown" class="custom-dropdown-list absolute left-0 right-0 top-full mt-1 bg-slate-900 border border-slate-700 rounded shadow-2xl max-h-56 overflow-y-auto hidden z-50"></div>
                 </div>
             </div>
             <div class="flex justify-end gap-2 pt-2">
                 <button onclick="closeEditPackModal()" class="px-3 py-1.5 text-xs font-medium text-slate-400 hover:text-slate-200 bg-slate-700 rounded">Cancel</button>
-                <button id="pack-edit-save-btn" onclick="saveEditedPack()" class="px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded">Save Pack Changes</button>
+                <button id="pack-edit-save" onclick="saveEditedPack()" class="px-3 py-1.5 text-xs font-medium text-white bg-emerald-600 hover:bg-emerald-500 rounded">Save Pack Changes</button>
             </div>
         </div>
     </div>

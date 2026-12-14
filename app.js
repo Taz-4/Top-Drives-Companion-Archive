@@ -54,6 +54,14 @@ const APP_PIN = "0408";
         const todayStr = `${todayObj.getFullYear()}-${String(todayObj.getMonth() + 1).padStart(2, '0')}-${String(todayObj.getDate()).padStart(2, '0')}`;
         let selectedCalendarDate = todayStr;
 
+        let slotSearchRequestIds = {};
+        let activeSlotSuggestionIndexes = {};
+        let editCarSuggestionIndex = 0;
+        let editCarSearchRequestId = 0;
+        let currentEditPackGroupId = null;
+        let currentEditPackUsesGroupId = false;
+        let luckTimelineMode = 'cumulative';
+
         
         
         
@@ -78,76 +86,6 @@ const APP_PIN = "0408";
         }
 
         let lastAction = null;
-        const slotSuggestionState = {};
-        const slotSearchRequestSequence = {};
-        let editCarSuggestionState = { cars: [], selectedIndex: -1 };
-        let editCarSearchRequestSequence = 0;
-        let currentEditPackGroupId = null;
-        let currentEditPackUsesGroupId = false;
-        let currentEditPackRows = [];
-
-        function normalizeCarName(name) {
-            return String(name || '').replace(/\s*\([^)]*\)/g, '').trim().toLowerCase();
-        }
-
-        async function fetchCarPullCounts(cars) {
-            const carList = Array.isArray(cars) ? cars : [];
-            const ids = Array.from(new Set(carList.map(car => car && car.id !== null && car.id !== undefined ? String(car.id) : '').filter(Boolean)));
-            const names = Array.from(new Set(carList.map(car => car && car.name ? String(car.name) : '').filter(Boolean)));
-            const byId = {};
-            const byName = {};
-
-            async function collectRows(buildQuery, callback) {
-                let page = 0;
-                const pageSize = 1000;
-                while (page < 1000) {
-                    const start = page * pageSize;
-                    const end = start + pageSize - 1;
-                    const result = await buildQuery().range(start, end);
-                    if (result.error) throw result.error;
-                    const rows = result.data || [];
-                    rows.forEach(callback);
-                    if (rows.length < pageSize) break;
-                    page++;
-                }
-            }
-
-            if (ids.length > 0) {
-                await collectRows(
-                    () => db.from('pulls').select('car_id, car_name')
-                        .or('is_legacy.is.null,is_legacy.eq.false')
-                        .in('car_id', ids),
-                    row => {
-                        if (row.car_id !== null && row.car_id !== undefined) {
-                            const key = String(row.car_id);
-                            byId[key] = (byId[key] || 0) + 1;
-                        }
-                    }
-                );
-            }
-
-            if (names.length > 0) {
-                await collectRows(
-                    () => db.from('pulls').select('car_name')
-                        .or('is_legacy.is.null,is_legacy.eq.false')
-                        .is('car_id', null)
-                        .in('car_name', names),
-                    row => {
-                        const key = normalizeCarName(row.car_name);
-                        if (key) byName[key] = (byName[key] || 0) + 1;
-                    }
-                );
-            }
-
-            return { byId, byName };
-        }
-
-        function getCarPullCount(counts, car) {
-            if (!counts || !car) return null;
-            const byId = car.id !== null && car.id !== undefined ? (counts.byId[String(car.id)] || 0) : 0;
-            const byName = counts.byName[normalizeCarName(car.name)] || 0;
-            return byId + byName;
-        }
 
         function setLastAction(actionType, dataPayload, description) {
             lastAction = { type: actionType, data: dataPayload };
@@ -171,36 +109,27 @@ const APP_PIN = "0408";
 
         async function triggerGlobalUndo() {
             if (!lastAction) return;
-
-            if (lastAction.type === 'SUBMIT_PACK') {
-                const idsToDelete = lastAction.data.map(row => row.id);
-                const { error } = await db.from('pulls').delete().in('id', idsToDelete);
-
-                if (error) {
-                    alert('Error undoing pack submission: ' + error.message);
-                } else {
-                    cachedAllPulls = [];
-                    loadPulls();
-                    if (!document.getElementById('tab-content-filtered').classList.contains('hidden')) {
-                        await fetchAllDatabasePulls();
-                        loadFilteredStats();
-                    }
-                    clearLastAction();
+            const action = lastAction;
+            const button = document.getElementById('global-undo-btn');
+            button.disabled = true;
+            try {
+                let error = null;
+                if (action.type === 'SUBMIT_PACK') {
+                    const ids = action.data.map(row => row.id);
+                    ({ error } = await db.from('pulls').delete().in('id', ids));
+                } else if (action.type === 'DELETE_ROW' || action.type === 'DELETE_PACK') {
+                    ({ error } = await db.from('pulls').insert(action.data));
+                } else if (action.type === 'EDIT_PACK') {
+                    ({ error } = await db.from('pulls').upsert(action.data, { onConflict: 'id' }));
                 }
-            } else if (lastAction.type === 'DELETE_ROW' || lastAction.type === 'DELETE_PACK') {
-                const { error } = await db.from('pulls').insert(lastAction.data);
-
                 if (error) {
-                    alert('Error undoing deletion: ' + error.message);
-                } else {
-                    cachedAllPulls = [];
-                    loadPulls();
-                    if (!document.getElementById('tab-content-filtered').classList.contains('hidden')) {
-                        await fetchAllDatabasePulls();
-                        loadFilteredStats();
-                    }
-                    clearLastAction();
+                    alert('Error undoing last action: ' + error.message);
+                    return;
                 }
+                clearLastAction();
+                await refreshAfterPullMutation(action.type === 'EDIT_PACK' || action.type === 'DELETE_PACK');
+            } finally {
+                button.disabled = !lastAction;
             }
         }
 
@@ -286,33 +215,32 @@ const APP_PIN = "0408";
                 this.input = document.getElementById(inputId);
                 this.dropdown = document.getElementById(dropdownId);
                 this.storageKey = storageKey;
-                this.defaultOptions = defaultOptions || [];
+                this.defaultOptions = defaultOptions;
                 this.nextFocusId = nextFocusId || null;
-                this.options = this.loadOptions();
+                this.visibleOptions = [];
                 this.highlightedIndex = -1;
+                this.options = this.loadOptions();
                 this.init();
             }
 
             loadOptions() {
-                let saved = null;
-                try {
-                    saved = JSON.parse(localStorage.getItem(this.storageKey) || 'null');
-                } catch (error) {
-                    console.warn('Could not read saved dropdown options:', error);
+                let saved;
+                try { saved = JSON.parse(localStorage.getItem(this.storageKey) || 'null'); }
+                catch (error) {
+                    console.warn(`Could not read saved options for ${this.storageKey}:`, error);
+                    saved = null;
                 }
-                let list = saved !== null && Array.isArray(saved) ? saved : this.defaultOptions.slice();
+                let list = saved !== null ? saved : [...this.defaultOptions];
                 list = list.map(opt => canonicalPackType(opt)).filter(Boolean);
                 const sorted = this.sortOptions(Array.from(new Set(list)));
                 localStorage.setItem(this.storageKey, JSON.stringify(sorted));
                 return sorted;
             }
 
-            saveOptions() {
-                localStorage.setItem(this.storageKey, JSON.stringify(this.options));
-            }
+            saveOptions() { localStorage.setItem(this.storageKey, JSON.stringify(this.options)); }
 
             sortOptions(arr) {
-                return arr.slice().sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+                return [...arr].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
             }
 
             addOption(value) {
@@ -325,185 +253,146 @@ const APP_PIN = "0408";
                 }
             }
 
-            deleteOption(value, event) {
-                if (event) event.stopPropagation();
-                this.options = this.options.filter(opt => opt !== value);
+            deleteOption(optionToDelete) {
+                this.options = this.options.filter(opt => opt !== optionToDelete);
                 this.saveOptions();
-                if (this.input.value === value) this.input.value = '';
+                if (this.input.value === optionToDelete) this.input.value = '';
                 this.render();
             }
 
             focusNext() {
                 if (!this.nextFocusId) return;
                 const next = document.getElementById(this.nextFocusId);
-                if (next && !next.disabled) next.focus();
+                if (next) next.focus();
             }
 
-            close() {
-                this.dropdown.classList.add('hidden');
-                this.highlightedIndex = -1;
-                this.updateHighlight();
+            setHighlightedIndex(index) {
+                const rows = Array.from(this.dropdown.querySelectorAll('.dropdown-option-row'));
+                if (!rows.length) { this.highlightedIndex = -1; return; }
+                this.highlightedIndex = Math.max(0, Math.min(index, rows.length - 1));
+                rows.forEach((row, idx) => {
+                    row.classList.toggle('dropdown-option-highlighted', idx === this.highlightedIndex);
+                    if (idx === this.highlightedIndex) row.scrollIntoView({ block: 'nearest' });
+                });
             }
 
-            selectValue(value, addNew) {
-                if (addNew) {
-                    value = canonicalPackType(value);
+            chooseOption(option) {
+                if (!option) return;
+                if (option.type === 'add') {
+                    const value = canonicalPackType(this.input.value.trim());
                     this.addOption(value);
+                    this.input.value = value;
+                } else {
+                    this.input.value = option.value;
                 }
-                this.input.value = value;
                 this.close();
                 this.focusNext();
-            }
-
-            updateHighlight() {
-                if (!this.dropdown) return;
-                const rows = Array.from(this.dropdown.querySelectorAll('[data-dropdown-index]'));
-                rows.forEach((row, index) => {
-                    const active = index === this.highlightedIndex;
-                    row.classList.toggle('dropdown-option-highlight', active);
-                    row.setAttribute('aria-selected', active ? 'true' : 'false');
-                });
-                if (this.highlightedIndex >= 0 && rows[this.highlightedIndex]) {
-                    rows[this.highlightedIndex].scrollIntoView({ block: 'nearest' });
-                }
-            }
-
-            moveHighlight(direction) {
-                const rows = Array.from(this.dropdown.querySelectorAll('[data-dropdown-index]'));
-                if (rows.length === 0) return;
-                if (this.highlightedIndex < 0) {
-                    this.highlightedIndex = direction > 0 ? 0 : rows.length - 1;
-                } else {
-                    this.highlightedIndex = (this.highlightedIndex + direction + rows.length) % rows.length;
-                }
-                this.updateHighlight();
-            }
-
-            selectHighlighted() {
-                const rows = Array.from(this.dropdown.querySelectorAll('[data-dropdown-index]'));
-                if (this.highlightedIndex < 0 || !rows[this.highlightedIndex]) {
-                    const query = this.input.value.trim();
-                    if (query) {
-                        const exact = this.options.find(opt => opt.toLowerCase() === query.toLowerCase());
-                        if (exact) {
-                            this.selectValue(exact, false);
-                            return true;
-                        }
-                        this.selectValue(query, true);
-                        return true;
-                    }
-                    return false;
-                }
-                const row = rows[this.highlightedIndex];
-                this.selectValue(row.dataset.value || '', row.dataset.addNew === 'true');
-                return true;
             }
 
             render() {
                 const query = this.input.value.trim().toLowerCase();
                 const filtered = this.options.filter(opt => opt.toLowerCase().includes(query));
                 this.dropdown.innerHTML = '';
-                this.highlightedIndex = -1;
-                let rowIndex = 0;
+                this.visibleOptions = [];
 
-                const exactMatch = this.options.some(opt => opt.toLowerCase() === query);
+                const exactMatch = this.options.find(opt => opt.toLowerCase() === query);
                 if (query && !exactMatch) {
-                    const addRow = document.createElement('div');
-                    addRow.className = 'dropdown-option-row dropdown-add-option p-2 text-xs font-semibold border-b border-slate-800';
-                    addRow.textContent = '+ Add "' + this.input.value.trim() + '"';
-                    addRow.dataset.dropdownIndex = String(rowIndex++);
-                    addRow.dataset.value = this.input.value.trim();
-                    addRow.dataset.addNew = 'true';
-                    addRow.setAttribute('role', 'option');
-                    addRow.onmousedown = event => {
+                    const addRow = document.createElement('button');
+                    addRow.type = 'button';
+                    addRow.className = 'dropdown-option-row w-full min-h-9 p-2 text-left text-xs text-emerald-400 hover:bg-slate-800 cursor-pointer font-semibold border-b border-slate-800';
+                    addRow.textContent = `+ Add "${this.input.value.trim()}"`;
+                    addRow.addEventListener('mousedown', event => event.preventDefault());
+                    addRow.addEventListener('click', event => {
                         event.preventDefault();
-                        this.selectValue(this.input.value.trim(), true);
-                    };
+                        this.chooseOption({ type: 'add' });
+                    });
                     this.dropdown.appendChild(addRow);
+                    this.visibleOptions.push({ type: 'add' });
                 }
 
-                filtered.forEach(value => {
+                filtered.forEach(opt => {
                     const row = document.createElement('div');
-                    row.className = 'dropdown-option-row p-2 text-xs flex justify-between items-center border-b border-slate-800/60 last:border-0 text-slate-100';
-                    row.dataset.dropdownIndex = String(rowIndex++);
-                    row.dataset.value = value;
-                    row.dataset.addNew = 'false';
-                    row.setAttribute('role', 'option');
-
+                    row.className = 'dropdown-option-row w-full min-h-9 px-2 py-1.5 cursor-pointer text-xs flex justify-between items-center border-b border-slate-800/60 last:border-0 text-slate-100';
                     const textSpan = document.createElement('span');
-                    textSpan.textContent = value;
+                    textSpan.textContent = opt;
                     textSpan.className = 'flex-1';
                     row.appendChild(textSpan);
 
-                    const deleteButton = document.createElement('button');
-                    deleteButton.type = 'button';
-                    deleteButton.className = 'text-slate-500 hover:text-red-400 font-bold px-1.5 py-0.5 rounded text-xs ml-2 hover:bg-slate-700/50 transition';
-                    deleteButton.textContent = '✕';
-                    deleteButton.title = 'Remove saved option';
-                    deleteButton.onmousedown = event => {
+                    const delBtn = document.createElement('button');
+                    delBtn.type = 'button';
+                    delBtn.className = 'text-slate-500 hover:text-red-400 font-bold px-1.5 py-0.5 rounded text-xs ml-2 hover:bg-slate-700/50 transition';
+                    delBtn.textContent = '✕';
+                    delBtn.title = `Remove ${opt}`;
+                    delBtn.addEventListener('mousedown', event => { event.preventDefault(); event.stopPropagation(); });
+                    delBtn.addEventListener('click', event => {
+                        event.preventDefault(); event.stopPropagation(); this.deleteOption(opt);
+                    });
+                    row.appendChild(delBtn);
+                    row.addEventListener('mousedown', event => event.preventDefault());
+                    row.addEventListener('click', event => {
+                        if (event.target === delBtn) return;
                         event.preventDefault();
-                        event.stopPropagation();
-                        this.deleteOption(value, event);
-                    };
-                    row.appendChild(deleteButton);
-
-                    row.onmousedown = event => {
-                        if (event.target === deleteButton) return;
-                        event.preventDefault();
-                        this.selectValue(value, false);
-                    };
+                        this.chooseOption({ type: 'option', value: opt });
+                    });
                     this.dropdown.appendChild(row);
+                    this.visibleOptions.push({ type: 'option', value: opt });
                 });
+
+                if (exactMatch) this.highlightedIndex = this.visibleOptions.findIndex(x => x.type === 'option' && x.value === exactMatch);
+                else this.highlightedIndex = this.visibleOptions.length ? 0 : -1;
+                if (this.highlightedIndex >= 0) this.setHighlightedIndex(this.highlightedIndex);
             }
 
             open() {
-                document.querySelectorAll('.custom-dropdown-list').forEach(element => element.classList.add('hidden'));
+                document.querySelectorAll('.custom-dropdown-list').forEach(el => el.classList.add('hidden'));
                 this.options = this.loadOptions();
                 this.render();
                 this.dropdown.classList.remove('hidden');
             }
 
-            handleKeydown(event) {
-                if (event.key === 'ArrowDown') {
-                    event.preventDefault();
-                    if (this.dropdown.classList.contains('hidden')) this.open();
-                    this.moveHighlight(1);
-                } else if (event.key === 'ArrowUp') {
-                    event.preventDefault();
-                    if (this.dropdown.classList.contains('hidden')) this.open();
-                    this.moveHighlight(-1);
-                } else if (event.key === 'Enter') {
-                    if (!this.dropdown.classList.contains('hidden')) {
-                        event.preventDefault();
-                        this.selectHighlighted();
-                    }
-                } else if (event.key === 'Escape') {
-                    if (!this.dropdown.classList.contains('hidden')) {
-                        event.preventDefault();
-                        this.close();
-                    }
-                }
-            }
+            close() { this.dropdown.classList.add('hidden'); }
 
             init() {
-                if (!this.input || !this.dropdown) return;
                 this.input.addEventListener('focus', () => this.open());
-                this.input.addEventListener('input', () => {
-                    this.options = this.loadOptions();
-                    this.render();
-                    this.dropdown.classList.remove('hidden');
+                this.input.addEventListener('input', () => { this.open(); this.render(); });
+                this.input.addEventListener('keydown', event => {
+                    const isOpen = !this.dropdown.classList.contains('hidden');
+                    if (event.key === 'Escape') {
+                        if (isOpen) { event.preventDefault(); this.close(); }
+                        return;
+                    }
+                    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                        event.preventDefault();
+                        if (!isOpen) this.open();
+                        if (!this.visibleOptions.length) return;
+                        const direction = event.key === 'ArrowDown' ? 1 : -1;
+                        const nextIndex = this.highlightedIndex < 0
+                            ? (direction > 0 ? 0 : this.visibleOptions.length - 1)
+                            : (this.highlightedIndex + direction + this.visibleOptions.length) % this.visibleOptions.length;
+                        this.setHighlightedIndex(nextIndex);
+                        return;
+                    }
+                    if (event.key === 'Enter') {
+                        if (isOpen && this.highlightedIndex >= 0) {
+                            event.preventDefault();
+                            this.chooseOption(this.visibleOptions[this.highlightedIndex]);
+                        } else if (this.input.value.trim()) {
+                            event.preventDefault();
+                            const value = canonicalPackType(this.input.value.trim());
+                            this.addOption(value);
+                            this.input.value = value;
+                            this.close();
+                            this.focusNext();
+                        }
+                    }
                 });
-                this.input.addEventListener('keydown', event => this.handleKeydown(event));
-                this.input.addEventListener('blur', () => {
-                    window.setTimeout(() => this.close(), 180);
-                });
+                this.input.addEventListener('blur', () => setTimeout(() => this.close(), 180));
             }
         }
 
         let packTypeDropdown, obtainedDropdown, flavourDropdown;
-        let packEditTypeDropdown, packEditObtainedDropdown, packEditFlavourDropdown;
 
-                function switchTab(tabName) {
+        function switchTab(tabName) {
             ['logger', 'analytics', 'calendar', 'filtered'].forEach(t => {
                 const content = document.getElementById(`tab-content-${t}`);
                 const btn = document.getElementById(`tab-btn-${t}`);
@@ -575,11 +464,147 @@ const APP_PIN = "0408";
             }
         }
 
-        function generateCardSlots() {
+async function fetchActivePullHistoryForCars(carRecords) {
+            const records = Array.isArray(carRecords) ? carRecords : [];
+            const ids = [...new Set(records.map(car => car && (car.id !== undefined ? car.id : car.car_id)).filter(value => value !== null && value !== undefined && value !== ''))];
+            const names = [...new Set(records.map(car => ((car && (car.name || car.car_name)) || '').trim()).filter(Boolean))];
+            const history = [];
+            const pageSize = 1000;
+
+            async function fetchPages(buildQuery) {
+                let offset = 0;
+                while (true) {
+                    const { data, error } = await buildQuery()
+                        .order('created_at', { ascending: true })
+                        .order('slot_number', { ascending: true })
+                        .order('id', { ascending: true })
+                        .range(offset, offset + pageSize - 1);
+                    if (error) throw new Error(error.message);
+                    if (!data || data.length === 0) break;
+                    history.push(...data);
+                    if (data.length < pageSize) break;
+                    offset += pageSize;
+                }
+            }
+
+            for (let i = 0; i < ids.length; i += 100) {
+                const batch = ids.slice(i, i + 100);
+                await fetchPages(() => db.from('pulls')
+                    .select('id, car_id, car_name, created_at, date, slot_number, pack_group_id')
+                    .in('car_id', batch)
+                    .or('is_legacy.is.null,is_legacy.eq.false'));
+            }
+            for (let i = 0; i < names.length; i += 50) {
+                const batch = names.slice(i, i + 50);
+                await fetchPages(() => db.from('pulls')
+                    .select('id, car_id, car_name, created_at, date, slot_number, pack_group_id')
+                    .is('car_id', null)
+                    .in('car_name', batch)
+                    .or('is_legacy.is.null,is_legacy.eq.false'));
+            }
+            return history;
+        }
+
+        function normaliseCarName(name) {
+            return String(name || '').replace(/\s*\([^)]*\)/g, '').trim().toLowerCase();
+        }
+
+        function getPullCarKey(record) {
+            if (record && record.car_id !== null && record.car_id !== undefined && record.car_id !== '') return `id:${String(record.car_id)}`;
+            return `name:${normaliseCarName(record && record.car_name)}`;
+        }
+
+        function getCarRecordKey(car) {
+            if (car && car.id !== null && car.id !== undefined && car.id !== '') return `id:${String(car.id)}`;
+            return `name:${normaliseCarName(car && car.name)}`;
+        }
+
+        function getDuplicateCounts(historyRows) {
+            const counts = {};
+            (historyRows || []).forEach(row => {
+                const key = getPullCarKey(row);
+                if (key && key !== 'name:') counts[key] = (counts[key] || 0) + 1;
+            });
+            return counts;
+        }
+
+        function getPriorCountByPullId(historyRows) {
+            const sorted = [...(historyRows || [])].sort((a, b) => {
+                const aTime = String(a.created_at || a.date || '');
+                const bTime = String(b.created_at || b.date || '');
+                if (aTime !== bTime) return aTime.localeCompare(bTime);
+                if (String(a.pack_group_id || '') === String(b.pack_group_id || '')) return (a.slot_number || 0) - (b.slot_number || 0);
+                return String(a.id || '').localeCompare(String(b.id || ''));
+            });
+            const seenById = {};
+            const seenByName = {};
+            const seenWithoutIdByName = {};
+            const priorById = new Map();
+            sorted.forEach(row => {
+                const nameKey = `name:${normaliseCarName(row.car_name)}`;
+                const hasId = row.car_id !== null && row.car_id !== undefined && row.car_id !== '';
+                let prior = 0;
+                if (hasId) {
+                    const idKey = `id:${String(row.car_id)}`;
+                    prior = (seenById[idKey] || 0) + (seenWithoutIdByName[nameKey] || 0);
+                    seenById[idKey] = (seenById[idKey] || 0) + 1;
+                    seenByName[nameKey] = (seenByName[nameKey] || 0) + 1;
+                } else if (nameKey !== 'name:') {
+                    prior = seenByName[nameKey] || 0;
+                    seenWithoutIdByName[nameKey] = (seenWithoutIdByName[nameKey] || 0) + 1;
+                    seenByName[nameKey] = (seenByName[nameKey] || 0) + 1;
+                }
+                if (row.id !== null && row.id !== undefined) priorById.set(String(row.id), prior);
+            });
+            return priorById;
+        }
+
+        function getDuplicateBadge(priorCount) {
+            if (priorCount === null || priorCount === undefined) return '';
+            if (priorCount === 0) return '<span class="duplicate-badge duplicate-new">NEW</span>';
+            return `<span class="duplicate-badge duplicate-again">DUP ×${priorCount}</span>`;
+        }
+
+        function moveCarSuggestionHighlight(slotIndex, nextIndex) {
+            const suggestions = document.getElementById(`slot-suggestions-${slotIndex}`);
+            if (!suggestions) return;
+            const rows = Array.from(suggestions.querySelectorAll('.car-suggestion-row'));
+            if (!rows.length) return;
+            const bounded = Math.max(0, Math.min(nextIndex, rows.length - 1));
+            activeSlotSuggestionIndexes[slotIndex] = bounded;
+            rows.forEach((row, index) => {
+                row.classList.toggle('car-suggestion-highlighted', index === bounded);
+                if (index === bounded) row.scrollIntoView({ block: 'nearest' });
+            });
+        }
+
+        function resetPackFormAfterSubmit() {
+            document.getElementById('pack-type').value = '';
+            document.getElementById('obtained').value = '';
+            document.getElementById('regular-pack').value = 'Yes';
+            document.getElementById('pack-subtype').value = '';
+            toggleFlavourField();
+            generateCardSlots();
+            document.getElementById('pack-type').focus();
+        }
+
+        async function refreshAfterPullMutation(refreshFilterSetup = false) {
+            cachedAllPulls = [];
+            await loadPulls();
+            if (!document.getElementById('tab-content-analytics').classList.contains('hidden')) await loadAnalyticsData();
+            else if (!document.getElementById('tab-content-calendar').classList.contains('hidden')) await loadCalendarData();
+            else if (!document.getElementById('tab-content-filtered').classList.contains('hidden')) {
+                if (refreshFilterSetup) await loadFilteredStatsSetup();
+                else { await fetchAllDatabasePulls(); await loadFilteredStats(); }
+            }
+        }
+
+                function generateCardSlots() {
             const count = parseInt(document.getElementById('card-count-select').value) || 5;
             const container = document.getElementById('slots-container');
             container.innerHTML = '';
             activeSlotsData = new Array(count).fill(null);
+            activeSlotSuggestionIndexes = {};
 
             for (let i = 0; i < count; i++) {
                 const slotDiv = document.createElement('div');
@@ -589,221 +614,161 @@ const APP_PIN = "0408";
                         <span class="font-mono font-semibold text-slate-300">Card ${i + 1}</span>
                         <span id="slot-badge-${i}" class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800">Pending</span>
                     </div>
-                    <input type="text" id="slot-input-${i}" oninput="searchCarsForSlot(${i})" onkeydown="handleSlotSearchKeydown(event, ${i})" placeholder="Search car name..." autocomplete="off" class="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500">
-                    <div id="slot-suggestions-${i}" class="absolute left-0 right-0 top-14 bg-slate-900 border border-slate-700 rounded shadow-2xl max-h-60 overflow-y-auto hidden z-30"></div>
+                    <input type="text" id="slot-input-${i}" oninput="searchCarsForSlot(${i})" placeholder="Search car name..." autocomplete="off" role="combobox" aria-expanded="false" aria-controls="slot-suggestions-${i}" class="w-full bg-slate-800 border border-slate-700 rounded p-1.5 text-xs text-slate-100 focus:outline-none focus:border-emerald-500">
+                    <div id="slot-suggestions-${i}" class="absolute left-0 right-0 top-14 bg-slate-900 border border-slate-700 rounded shadow-2xl max-h-60 overflow-y-auto hidden z-30" role="listbox"></div>
                 `;
                 container.appendChild(slotDiv);
+                const input = document.getElementById(`slot-input-${i}`);
+                input.addEventListener('keydown', event => {
+                    const list = document.getElementById(`slot-suggestions-${i}`);
+                    const isOpen = list && !list.classList.contains('hidden');
+                    const rows = isOpen ? Array.from(list.querySelectorAll('.car-suggestion-row')) : [];
+                    if (event.key === 'Escape' && isOpen) {
+                        event.preventDefault(); list.classList.add('hidden'); input.setAttribute('aria-expanded', 'false');
+                    } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && rows.length) {
+                        event.preventDefault();
+                        const dir = event.key === 'ArrowDown' ? 1 : -1;
+                        const current = activeSlotSuggestionIndexes[i] === undefined ? -1 : activeSlotSuggestionIndexes[i];
+                        moveCarSuggestionHighlight(i, Math.max(0, Math.min(rows.length - 1, current + dir)));
+                    } else if (event.key === 'Enter' && rows.length) {
+                        event.preventDefault();
+                        const index = activeSlotSuggestionIndexes[i] === undefined ? 0 : activeSlotSuggestionIndexes[i];
+                        const row = rows[index] || rows[0];
+                        if (row && row._car) {
+                            const car = row._car;
+                            selectCarForSlot(i, car.id, car.name, car.rarity, car.rq);
+                        }
+                    }
+                });
             }
         }
 
         async function searchCarsForSlot(slotIndex) {
-            const query = document.getElementById('slot-input-' + slotIndex).value.trim();
-            const suggestions = document.getElementById('slot-suggestions-' + slotIndex);
-            slotSearchRequestSequence[slotIndex] = (slotSearchRequestSequence[slotIndex] || 0) + 1;
-            const requestId = slotSearchRequestSequence[slotIndex];
+            const input = document.getElementById(`slot-input-${slotIndex}`);
+            const query = input.value.trim();
+            const suggestions = document.getElementById(`slot-suggestions-${slotIndex}`);
+            const requestId = (slotSearchRequestIds[slotIndex] || 0) + 1;
+            slotSearchRequestIds[slotIndex] = requestId;
 
-            document.querySelectorAll('[id^="slot-suggestions-"]').forEach(element => {
-                if (element.id !== 'slot-suggestions-' + slotIndex) element.classList.add('hidden');
+            document.querySelectorAll('[id^="slot-suggestions-"]').forEach(el => {
+                if (el.id !== `slot-suggestions-${slotIndex}`) el.classList.add('hidden');
             });
-
             if (query.length < 2) {
-                suggestions.classList.add('hidden');
-                slotSuggestionState[slotIndex] = { cars: [], selectedIndex: -1 };
-                return;
+                suggestions.classList.add('hidden'); input.setAttribute('aria-expanded', 'false'); return;
             }
 
-            const result = await db.from('cars')
+            suggestions.innerHTML = '<div class="p-2 text-xs text-slate-500">Searching cars...</div>';
+            suggestions.classList.remove('hidden'); input.setAttribute('aria-expanded', 'true');
+            const { data, error } = await db.from('cars')
                 .select('id, name, rarity, rq')
-                .ilike('name', '%' + query + '%')
+                .ilike('name', `%${query}%`)
                 .order('rq', { ascending: false })
                 .limit(300);
-
-            if (requestId !== slotSearchRequestSequence[slotIndex]) return;
-            if (result.error) {
-                suggestions.innerHTML = '<div class="p-2 text-xs text-red-400">Car search failed: ' + escapeHtmlText(result.error.message) + '</div>';
-                suggestions.classList.remove('hidden');
-                return;
+            if (requestId !== slotSearchRequestIds[slotIndex] || input.value.trim() !== query) return;
+            if (error) {
+                suggestions.innerHTML = `<div class="p-2 text-xs text-red-400">Car search failed: ${escapeHtmlText(error.message)}</div>`; return;
             }
-            const data = result.data || [];
-            if (data.length === 0) {
-                slotSuggestionState[slotIndex] = { cars: [], selectedIndex: -1 };
-                suggestions.innerHTML = '<div class="p-2 text-xs text-slate-500">No matching cars</div>';
-                suggestions.classList.remove('hidden');
-                return;
+            if (!data || !data.length) {
+                suggestions.innerHTML = '<div class="p-2 text-xs text-slate-500">No matching cars</div>'; return;
             }
 
-            let counts = null;
+            let duplicateCounts;
             try {
-                counts = await fetchCarPullCounts(data);
-            } catch (error) {
-                console.warn('Could not retrieve live duplicate counts:', error.message);
+                const history = await fetchActivePullHistoryForCars(data);
+                if (requestId !== slotSearchRequestIds[slotIndex] || input.value.trim() !== query) return;
+                duplicateCounts = getDuplicateCounts(history);
+            } catch (duplicateError) {
+                console.error('Could not check existing pulls for car search:', duplicateError);
+                suggestions.innerHTML = `<div class="p-2 text-xs text-red-400">Could not check previous pulls: ${escapeHtmlText(duplicateError.message)}</div>`; return;
             }
-            if (requestId !== slotSearchRequestSequence[slotIndex]) return;
 
-            const selectedEarlierInPack = {};
-            activeSlotsData.slice(0, slotIndex).filter(Boolean).forEach(car => {
-                const key = String(car.id);
-                selectedEarlierInPack[key] = (selectedEarlierInPack[key] || 0) + 1;
-            });
+            // Earlier selections in this unsaved pack count as prior pulls.
+            for (let i = 0; i < slotIndex; i++) {
+                const selectedCar = activeSlotsData[i];
+                if (!selectedCar) continue;
+                const key = getCarRecordKey(selectedCar);
+                duplicateCounts[key] = (duplicateCounts[key] || 0) + 1;
+            }
 
-            suggestions.innerHTML = data.map((car, index) => {
+            suggestions.innerHTML = '';
+            data.forEach(car => {
                 const classes = getRarityClass(car.rarity);
-                const baseCount = getCarPullCount(counts, car);
-                const priorInPack = selectedEarlierInPack[String(car.id)] || 0;
-                const priorCount = baseCount === null ? null : baseCount + priorInPack;
-                const duplicateMarkup = priorCount === null
-                    ? '<span class="text-[9px] text-slate-500 border border-slate-700 rounded px-1.5 py-0.5">CHECK</span>'
-                    : priorCount === 0
-                        ? '<span class="text-[9px] text-emerald-400 border border-emerald-700/60 rounded px-1.5 py-0.5">NEW</span>'
-                        : '<span class="text-[9px] text-amber-300 border border-amber-700/60 rounded px-1.5 py-0.5">DUP ×' + priorCount + '</span>';
-                return '<div data-car-index="' + index + '" class="dropdown-option-row p-2 cursor-pointer text-xs flex justify-between items-center gap-2 border-b border-slate-800 last:border-0">' +
-                    '<span class="text-slate-100 font-medium min-w-0 truncate">' + escapeHtmlText(car.name) + '</span>' +
-                    '<span class="flex items-center gap-2 shrink-0">' + duplicateMarkup +
-                    '<span class="font-mono ' + classes.text + '">RQ ' + (car.rq || 0) + ' • ' + escapeHtmlText(car.rarity) + '</span></span></div>';
-            }).join('');
-
-            slotSuggestionState[slotIndex] = { cars: data, selectedIndex: 0 };
-            suggestions.querySelectorAll('[data-car-index]').forEach(row => {
-                const index = Number(row.dataset.carIndex);
-                row.onmousedown = event => {
-                    event.preventDefault();
-                    const car = data[index];
-                    selectCarForSlot(slotIndex, car.id, car.name, car.rarity, car.rq);
-                };
+                const priorCount = (duplicateCounts[getCarRecordKey(car)] || 0) + (car.id !== null && car.id !== undefined ? (duplicateCounts[`name:${normaliseCarName(car.name)}`] || 0) : 0);
+                const row = document.createElement('button');
+                row.type = 'button';
+                row.className = 'car-suggestion-row w-full p-2 text-left cursor-pointer text-xs flex justify-between items-center gap-2 border-b border-slate-800 last:border-0';
+                row.setAttribute('role', 'option');
+                row.innerHTML = `
+                    <span class="min-w-0 text-slate-100 font-medium truncate">${escapeHtmlText(car.name)}</span>
+                    <span class="flex items-center gap-2 shrink-0">${getDuplicateBadge(priorCount)}<span class="font-mono ${classes.text}">RQ ${car.rq} • ${escapeHtmlText(car.rarity)}</span></span>
+                `;
+                row._car = car;
+                row.addEventListener('mousedown', event => event.preventDefault());
+                row.addEventListener('click', event => {
+                    event.preventDefault(); selectCarForSlot(slotIndex, car.id, car.name, car.rarity, car.rq);
+                });
+                suggestions.appendChild(row);
             });
-            updateSlotSuggestionHighlight(slotIndex, 0);
-            suggestions.classList.remove('hidden');
+            activeSlotSuggestionIndexes[slotIndex] = 0;
+            moveCarSuggestionHighlight(slotIndex, 0);
         }
 
-        function updateSlotSuggestionHighlight(slotIndex, selectedIndex) {
-            const suggestions = document.getElementById('slot-suggestions-' + slotIndex);
-            const state = slotSuggestionState[slotIndex];
-            if (!suggestions || !state) return;
-            state.selectedIndex = selectedIndex;
-            const rows = Array.from(suggestions.querySelectorAll('[data-car-index]'));
-            rows.forEach((row, index) => {
-                row.classList.toggle('dropdown-option-highlight', index === selectedIndex);
-                row.setAttribute('aria-selected', index === selectedIndex ? 'true' : 'false');
-            });
-            if (rows[selectedIndex]) rows[selectedIndex].scrollIntoView({ block: 'nearest' });
-        }
-
-        function handleSlotSearchKeydown(event, slotIndex) {
-            const suggestions = document.getElementById('slot-suggestions-' + slotIndex);
-            const state = slotSuggestionState[slotIndex];
-            if (event.key === 'Escape') {
-                if (suggestions && !suggestions.classList.contains('hidden')) {
-                    event.preventDefault();
-                    suggestions.classList.add('hidden');
-                }
-                return;
-            }
-            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Enter') return;
-            if (!suggestions || suggestions.classList.contains('hidden') || !state || state.cars.length === 0) return;
-            event.preventDefault();
-            if (event.key === 'Enter') {
-                const index = state.selectedIndex >= 0 ? state.selectedIndex : 0;
-                const car = state.cars[index];
-                if (car) selectCarForSlot(slotIndex, car.id, car.name, car.rarity, car.rq);
-                return;
-            }
-            const direction = event.key === 'ArrowDown' ? 1 : -1;
-            const next = state.selectedIndex < 0
-                ? (direction > 0 ? 0 : state.cars.length - 1)
-                : (state.selectedIndex + direction + state.cars.length) % state.cars.length;
-            updateSlotSuggestionHighlight(slotIndex, next);
-        }
-
-                function selectCarForSlot(slotIndex, id, name, rarity, rq) {
+        function selectCarForSlot(slotIndex, id, name, rarity, rq) {
             activeSlotsData[slotIndex] = { id, name, rarity, rq };
-            document.getElementById('slot-input-' + slotIndex).value = name + ' (RQ ' + rq + ')';
-
-            const badge = document.getElementById('slot-badge-' + slotIndex);
+            document.getElementById(`slot-input-${slotIndex}`).value = `${name} (RQ ${rq})`;
+            const badge = document.getElementById(`slot-badge-${slotIndex}`);
             const classes = getRarityClass(rarity);
             badge.textContent = rarity;
-            badge.className = 'text-[10px] font-mono px-1.5 py-0.5 rounded font-semibold ' + classes.badge;
-
-            document.getElementById('slot-suggestions-' + slotIndex).classList.add('hidden');
-            slotSuggestionState[slotIndex] = { cars: [], selectedIndex: -1 };
-
-            const nextInput = document.getElementById('slot-input-' + (slotIndex + 1));
+            badge.className = `text-[10px] font-mono px-1.5 py-0.5 rounded font-semibold ${classes.badge}`;
+            document.getElementById(`slot-suggestions-${slotIndex}`).classList.add('hidden');
+            document.getElementById(`slot-input-${slotIndex}`).setAttribute('aria-expanded', 'false');
+            const nextInput = document.getElementById(`slot-input-${slotIndex + 1}`);
             if (nextInput) nextInput.focus();
         }
 
-                async function submitPack() {
+        async function submitPack() {
             const date = document.getElementById('date-pulled').value;
             const packType = canonicalPackType(document.getElementById('pack-type').value);
             const obtained = document.getElementById('obtained').value.trim();
             const regularPack = document.getElementById('regular-pack').value;
             let packSubtype = document.getElementById('pack-subtype').value.trim();
-
-            if (!date || !packType || !obtained) {
-                alert('Please complete all required fields.');
-                return;
-            }
+            if (!date || !packType || !obtained) { alert('Please complete all required fields.'); return; }
 
             document.getElementById('pack-type').value = packType;
             packTypeDropdown.addOption(packType);
             obtainedDropdown.addOption(obtained);
-
-            if (regularPack === 'Yes') {
-                packSubtype = 'Regular';
-            } else {
-                if (!packSubtype) {
-                    alert('Please enter a collection flavour.');
-                    return;
-                }
+            if (regularPack === 'Yes') packSubtype = 'Regular';
+            else {
+                if (!packSubtype) { alert('Please enter a collection flavour.'); return; }
                 flavourDropdown.addOption(packSubtype);
             }
 
-            const count = parseInt(document.getElementById('card-count-select').value, 10) || 5;
+            const count = parseInt(document.getElementById('card-count-select').value) || 5;
             for (let i = 0; i < count; i++) {
-                if (!activeSlotsData[i]) {
-                    alert('Please select a car for Card ' + (i + 1) + '.');
-                    return;
-                }
+                if (!activeSlotsData[i]) { alert(`Please select a car for Card ${i + 1}.`); return; }
             }
 
-            const packGroupId = crypto.randomUUID();
-            const rowsToInsert = activeSlotsData.slice(0, count).map((car, index) => ({
-                date: date,
-                pack_type: packType,
-                obtained: obtained,
-                pack_subtype: packSubtype,
-                car_name: car.name,
-                car_rarity: car.rarity,
-                car_rq: car.rq,
-                car_id: car.id,
-                pack_group_id: packGroupId,
-                slot_number: index + 1,
-                is_legacy: false
-            }));
-
-            const { data, error } = await db.from('pulls').insert(rowsToInsert).select();
-            if (error) {
-                alert('Error submitting pack: ' + error.message);
-                return;
+            const submitButton = document.querySelector('button[onclick="submitPack()"]');
+            if (submitButton) { submitButton.disabled = true; submitButton.textContent = 'Saving Pack...'; }
+            try {
+                const packGroupId = crypto.randomUUID();
+                const rowsToInsert = activeSlotsData.slice(0, count).map((car, idx) => ({
+                    date, pack_type: packType, obtained, pack_subtype: packSubtype,
+                    car_name: car.name, car_rarity: car.rarity, car_rq: car.rq, car_id: car.id,
+                    pack_group_id: packGroupId, slot_number: idx + 1, is_legacy: false
+                }));
+                const { data, error } = await db.from('pulls').insert(rowsToInsert).select();
+                if (error) { alert('Error submitting pack: ' + error.message); return; }
+                cachedAllPulls = [];
+                setLastAction('SUBMIT_PACK', data, `${packType} Pack (${count} Cards)`);
+                resetPackFormAfterSubmit();
+                await refreshAfterPullMutation();
+            } finally {
+                if (submitButton) { submitButton.disabled = false; submitButton.textContent = 'Submit Entire Pack'; }
             }
-
-            cachedAllPulls = [];
-            setLastAction('SUBMIT_PACK', data, packType + ' Pack (' + count + ' Cards)');
-
-            // Keep the date and card count, but clear the fields for the next opening.
-            document.getElementById('pack-type').value = '';
-            document.getElementById('obtained').value = '';
-            document.getElementById('regular-pack').value = 'Yes';
-            document.getElementById('pack-subtype').value = '';
-            packTypeDropdown.close();
-            obtainedDropdown.close();
-            flavourDropdown.close();
-            toggleFlavourField();
-            generateCardSlots();
-            document.getElementById('pack-type').focus();
-
-            await loadPulls();
         }
 
-                function formatDisplayDate(dateString) {
+        function formatDisplayDate(dateString) {
             if (!dateString) return '-';
             const parts = dateString.split('-');
             if (parts.length === 3) {
@@ -815,35 +780,33 @@ const APP_PIN = "0408";
         }
 
         async function loadPulls() {
-            const { data, error } = await db
-                .from('pulls')
+            const tbody = document.getElementById('pulls-table-body');
+            tbody.innerHTML = '<tr><td colspan="9" class="p-4 text-center text-slate-500">Loading recent pulls...</td></tr>';
+            const { data, error } = await db.from('pulls')
                 .select('*')
                 .or('is_legacy.is.null,is_legacy.eq.false')
                 .order('created_at', { ascending: false })
                 .order('slot_number', { ascending: true })
                 .limit(30);
-
-            const tbody = document.getElementById('pulls-table-body');
-            if (error || !data || data.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="9" class="p-4 text-center text-slate-500">' +
-                    (error ? 'Error loading records: ' + escapeHtmlText(error.message) : 'No logged pulls found') + '</td></tr>';
-                return;
+            if (error) {
+                tbody.innerHTML = `<tr><td colspan="9" class="p-4 text-center text-red-400">Error loading pulls: ${escapeHtmlText(error.message)}</td></tr>`; return;
             }
-
+            if (!data || !data.length) {
+                tbody.innerHTML = '<tr><td colspan="9" class="p-4 text-center text-slate-500">No logged pulls found</td></tr>'; return;
+            }
             const normalised = data.map(row => ({ ...row, pack_type: canonicalPackType(row.pack_type) }));
             try {
-                const counts = await fetchCarPullCounts(normalised);
-                normalised.forEach(row => {
-                    const total = getCarPullCount(counts, row);
-                    row.duplicateStatus = total === null ? '' : (total <= 1 ? 'NEW' : 'DUP ×' + total);
-                });
-            } catch (countError) {
-                console.warn('Could not retrieve recent-pull duplicate counts:', countError.message);
+                const history = await fetchActivePullHistoryForCars(normalised);
+                const priorById = getPriorCountByPullId(history);
+                normalised.forEach(row => { row.duplicatePriorCount = priorById.has(String(row.id)) ? priorById.get(String(row.id)) : null; });
+            } catch (duplicateError) {
+                console.error('Could not calculate recent pull duplicate labels:', duplicateError);
+                normalised.forEach(row => { row.duplicatePriorCount = null; });
             }
             tbody.innerHTML = renderTableRows(normalised);
         }
 
-                async function fetchAllDatabaseCars() {
+        async function fetchAllDatabaseCars() {
             let allCars = [];
             let pageSize = 1000;
             let page = 0;
@@ -873,7 +836,7 @@ const APP_PIN = "0408";
             return allCars;
         }
 
-        async function fetchAllDatabasePulls(showErrors = true) {
+        async function fetchAllDatabasePulls() {
             let allData = [];
             let pageSize = 1000;
             let page = 0;
@@ -889,11 +852,8 @@ const APP_PIN = "0408";
                     .range(start, end);
 
                 if (error) {
-                    if (showErrors) {
-                        alert('Error loading data: ' + error.message);
-                        break;
-                    }
-                    throw error;
+                    alert('Error loading data: ' + error.message);
+                    break;
                 }
 
                 if (!data || data.length === 0) {
@@ -911,75 +871,7 @@ const APP_PIN = "0408";
             return allData;
         }
 
-        async function exportActivePulls(format) {
-            const csvButton = document.getElementById('export-csv-btn');
-            const jsonButton = document.getElementById('export-json-btn');
-            const activeButton = format === 'csv' ? csvButton : jsonButton;
-            const originalText = activeButton ? activeButton.textContent : '';
-            if (activeButton) {
-                activeButton.disabled = true;
-                activeButton.textContent = 'Exporting...';
-            }
-
-            try {
-                const rows = await fetchAllDatabasePulls(false);
-                if (!rows.length) {
-                    alert('There are no active pulls to export.');
-                    return;
-                }
-
-                const now = new Date();
-                const timestamp = now.getFullYear() + '-' +
-                    String(now.getMonth() + 1).padStart(2, '0') + '-' +
-                    String(now.getDate()).padStart(2, '0') + '_' +
-                    String(now.getHours()).padStart(2, '0') +
-                    String(now.getMinutes()).padStart(2, '0') +
-                    String(now.getSeconds()).padStart(2, '0');
-
-                let content;
-                let mimeType;
-                let extension;
-                if (format === 'csv') {
-                    const headers = Array.from(new Set(rows.flatMap(row => Object.keys(row))));
-                    const escapeCsv = value => {
-                        if (value === null || value === undefined) return '';
-                        const textValue = typeof value === 'object' ? JSON.stringify(value) : String(value);
-                        return '"' + textValue.replace(/"/g, '""') + '"';
-                    };
-                    content = '\uFEFF' + [
-                        headers.map(escapeCsv).join(','),
-                        ...rows.map(row => headers.map(header => escapeCsv(row[header])).join(','))
-                    ].join('\r\n');
-                    mimeType = 'text/csv;charset=utf-8';
-                    extension = 'csv';
-                } else if (format === 'json') {
-                    content = JSON.stringify(rows, null, 2);
-                    mimeType = 'application/json;charset=utf-8';
-                    extension = 'json';
-                } else {
-                    throw new Error('Unknown export format.');
-                }
-
-                const blob = new Blob([content], { type: mimeType });
-                const url = URL.createObjectURL(blob);
-                const anchor = document.createElement('a');
-                anchor.href = url;
-                anchor.download = 'top-drives-pulls-' + timestamp + '.' + extension;
-                document.body.appendChild(anchor);
-                anchor.click();
-                anchor.remove();
-                window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-            } catch (error) {
-                alert('Export failed: ' + error.message);
-            } finally {
-                if (activeButton) {
-                    activeButton.disabled = false;
-                    activeButton.textContent = originalText;
-                }
-            }
-        }
-
-                // Compute expected counts for a set of pulls grouped by pack
+        // Compute expected counts for a set of pulls grouped by pack
         function computeExpectedCountsForPulls(pullsList) {
             const expectedCounts = { "Legendary": 0, "Epic": 0, "Ultra Rare": 0, "Super Rare": 0, "Rare": 0, "Uncommon": 0, "Common": 0 };
             const groups = {};
@@ -1086,272 +978,197 @@ const APP_PIN = "0408";
             const ctx = canvas.getContext('2d');
             const dpr = window.devicePixelRatio || 1;
             const rect = canvas.getBoundingClientRect();
-            canvas.width = rect.width * dpr;
-            canvas.height = rect.height * dpr;
-            ctx.scale(dpr, dpr);
+            if (!rect.width || !rect.height) return;
+            canvas.width = Math.round(rect.width * dpr);
+            canvas.height = Math.round(rect.height * dpr);
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
             const width = rect.width;
             const height = rect.height;
             ctx.clearRect(0, 0, width, height);
-
             const padding = { left: 48, right: 18, top: 16, bottom: 24 };
             const plotW = Math.max(10, width - padding.left - padding.right);
             const plotH = Math.max(10, height - padding.top - padding.bottom);
 
-            // Group into chronological packs
             const groupsMap = {};
-            pulls.forEach(p => {
-                const gid = p.pack_group_id || p.id;
-                if (!groupsMap[gid]) {
-                    groupsMap[gid] = {
-                        gid,
-                        date: p.date || '',
-                        created_at: p.created_at || '',
-                        pulls: []
-                    };
-                }
-                groupsMap[gid].pulls.push(p);
+            (pulls || []).forEach(pull => {
+                const gid = pull.pack_group_id || pull.id;
+                if (!groupsMap[gid]) groupsMap[gid] = { gid, date: pull.date || '', created_at: pull.created_at || '', pulls: [] };
+                groupsMap[gid].pulls.push(pull);
             });
-
             const orderedPacks = Object.values(groupsMap).sort((a, b) => {
                 const dc = (a.date || '').localeCompare(b.date || '');
                 if (dc !== 0) return dc;
                 return String(a.created_at || '').localeCompare(String(b.created_at || ''));
             });
 
-            const modeSelect = document.getElementById('luck-window-select');
-            const mode = modeSelect ? modeSelect.value : 'cumulative';
-            const rollingWindow = mode === '20' ? 20 : (mode === '50' ? 50 : null);
-            const modeLabel = rollingWindow ? rollingWindow + '-Pack Rolling' : 'Cumulative';
-            const packStats = orderedPacks.map(grp => {
-                const exp = computeExpectedCountsForPulls(grp.pulls);
+            const packStats = orderedPacks.map((group, index) => {
+                const expected = computeExpectedCountsForPulls(group.pulls);
                 return {
-                    date: grp.date,
-                    actualHigh: grp.pulls.filter(p => ["Legendary", "Epic", "Ultra Rare"].includes(p.car_rarity)).length,
-                    expectedHigh: (exp["Legendary"] || 0) + (exp["Epic"] || 0) + (exp["Ultra Rare"] || 0)
+                    index: index + 1,
+                    date: group.date,
+                    actualHigh: group.pulls.filter(p => ['Legendary', 'Epic', 'Ultra Rare'].includes(p.car_rarity)).length,
+                    expectedHigh: (expected.Legendary || 0) + (expected.Epic || 0) + (expected['Ultra Rare'] || 0)
                 };
             });
 
+            const windowSize = luckTimelineMode === 'rolling20' ? 20 : (luckTimelineMode === 'rolling50' ? 50 : null);
             const points = [];
-            let runningActual = 0;
-            let runningExpected = 0;
-            for (let idx = 0; idx < packStats.length; idx++) {
-                runningActual += packStats[idx].actualHigh;
-                runningExpected += packStats[idx].expectedHigh;
-                let actualHigh = runningActual;
-                let expectedHigh = runningExpected;
-                let windowPacks = idx + 1;
-
-                if (rollingWindow) {
-                    const startIndex = Math.max(0, idx - rollingWindow + 1);
-                    actualHigh = 0;
-                    expectedHigh = 0;
-                    windowPacks = idx - startIndex + 1;
-                    for (let j = startIndex; j <= idx; j++) {
-                        actualHigh += packStats[j].actualHigh;
-                        expectedHigh += packStats[j].expectedHigh;
-                    }
+            let cumulativeActual = 0;
+            let cumulativeExpected = 0;
+            packStats.forEach((pack, index) => {
+                cumulativeActual += pack.actualHigh;
+                cumulativeExpected += pack.expectedHigh;
+                let actualHigh = cumulativeActual;
+                let expectedHigh = cumulativeExpected;
+                if (windowSize) {
+                    const startIndex = Math.max(0, index - windowSize + 1);
+                    const windowPacks = packStats.slice(startIndex, index + 1);
+                    actualHigh = windowPacks.reduce((sum, item) => sum + item.actualHigh, 0);
+                    expectedHigh = windowPacks.reduce((sum, item) => sum + item.expectedHigh, 0);
                 }
-
                 if (expectedHigh > 0) {
                     points.push({
-                        index: idx + 1,
-                        date: packStats[idx].date,
+                        index: pack.index,
+                        date: pack.date,
                         luck: (actualHigh / expectedHigh) * 100,
-                        actualHigh: actualHigh,
-                        expectedHigh: expectedHigh,
-                        windowPacks: windowPacks
+                        actualHigh,
+                        expectedHigh,
+                        windowPacks: windowSize ? Math.min(index + 1, windowSize) : index + 1
                     });
                 }
-            }
+            });
 
-            if (points.length === 0) {
+            if (!points.length) {
                 if (summaryEl) summaryEl.textContent = '';
                 ctx.fillStyle = '#94a3b8';
                 ctx.font = '11px sans-serif';
                 ctx.textAlign = 'center';
                 ctx.fillText('Not enough pack data with high-rarity odds to plot luck over time.', padding.left + plotW / 2, padding.top + plotH / 2);
+                if (tooltip) tooltip.classList.add('hidden');
                 return;
             }
 
-            // Sample up to 160 points evenly if large dataset for smooth rendering & hover
+            const modeLabel = luckTimelineMode === 'rolling20' ? '20-pack rolling' : (luckTimelineMode === 'rolling50' ? '50-pack rolling' : 'Cumulative');
+            const latest = points[points.length - 1];
+            if (summaryEl) summaryEl.textContent = `${modeLabel} latest: ${latest.luck.toFixed(1)}% (${latest.actualHigh} actual vs ${latest.expectedHigh.toFixed(1)} expected)`;
+
             const maxPts = 160;
             const plotPoints = points.length > maxPts
                 ? points.filter((_, i) => i % Math.ceil(points.length / maxPts) === 0 || i === points.length - 1)
                 : points;
-
-            const latest = points[points.length - 1];
-            if (summaryEl) {
-                summaryEl.textContent = 'Latest ' + modeLabel + ': ' + latest.luck.toFixed(1) +
-                    '% (' + latest.actualHigh + ' actual vs ' + latest.expectedHigh.toFixed(1) +
-                    ' expected across ' + latest.windowPacks + ' packs)';
-            }
-
-            const vals = plotPoints.map(p => p.luck);
+            const vals = plotPoints.map(point => point.luck);
             const minVal = Math.max(0, Math.floor((Math.min(...vals, 100) - 10) / 25) * 25);
             const maxVal = Math.max(150, Math.ceil((Math.max(...vals, 100) + 10) / 25) * 25);
             const span = Math.max(25, maxVal - minVal);
+            const toY = value => padding.top + plotH - ((value - minVal) / span) * plotH;
+            const toX = index => plotPoints.length === 1 ? padding.left + plotW / 2 : padding.left + (index / (plotPoints.length - 1)) * plotW;
 
-            const toY = v => padding.top + plotH - ((v - minVal) / span) * plotH;
-            const toX = i => plotPoints.length === 1
-                ? padding.left + plotW / 2
-                : padding.left + (i / (plotPoints.length - 1)) * plotW;
-
-            // Grid lines
             ctx.font = '9px monospace';
             ctx.textAlign = 'right';
-            const ticks = 4;
-            for (let t = 0; t <= ticks; t++) {
-                const v = minVal + (span * t) / ticks;
-                const y = toY(v);
-                ctx.strokeStyle = '#1e293b';
-                ctx.setLineDash([]);
-                ctx.lineWidth = 1;
-                ctx.beginPath();
-                ctx.moveTo(padding.left, y);
-                ctx.lineTo(width - padding.right, y);
-                ctx.stroke();
-
-                ctx.fillStyle = '#64748b';
-                ctx.fillText(`${Math.round(v)}%`, padding.left - 6, y + 3);
+            for (let tick = 0; tick <= 4; tick++) {
+                const value = minVal + (span * tick) / 4;
+                const y = toY(value);
+                ctx.strokeStyle = '#1e293b'; ctx.setLineDash([]); ctx.lineWidth = 1;
+                ctx.beginPath(); ctx.moveTo(padding.left, y); ctx.lineTo(width - padding.right, y); ctx.stroke();
+                ctx.fillStyle = '#64748b'; ctx.fillText(`${Math.round(value)}%`, padding.left - 6, y + 3);
             }
-
-            // 100% baseline line
             if (100 >= minVal && 100 <= maxVal) {
-                const baseY = toY(100);
-                ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
-                ctx.setLineDash([4, 4]);
-                ctx.lineWidth = 1;
-                ctx.beginPath();
-                ctx.moveTo(padding.left, baseY);
-                ctx.lineTo(width - padding.right, baseY);
-                ctx.stroke();
-                ctx.setLineDash([]);
+                const baselineY = toY(100);
+                ctx.strokeStyle = 'rgba(148, 163, 184, 0.55)'; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
+                ctx.beginPath(); ctx.moveTo(padding.left, baselineY); ctx.lineTo(width - padding.right, baselineY); ctx.stroke(); ctx.setLineDash([]);
             }
 
-            // Line path
             ctx.strokeStyle = latest.luck >= 100 ? '#34d399' : '#fbbf24';
-            ctx.lineWidth = 2;
-            ctx.setLineDash([]);
-            ctx.beginPath();
-            plotPoints.forEach((pt, i) => {
-                const x = toX(i);
-                const y = toY(pt.luck);
-                if (i === 0) ctx.moveTo(x, y);
-                else ctx.lineTo(x, y);
+            ctx.lineWidth = 2; ctx.setLineDash([]); ctx.beginPath();
+            plotPoints.forEach((point, index) => {
+                const x = toX(index); const y = toY(point.luck);
+                if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
             });
             ctx.stroke();
 
-            // X-axis start & end date labels
-            ctx.fillStyle = '#64748b';
-            ctx.font = '9px monospace';
-            ctx.textAlign = 'left';
+            ctx.fillStyle = '#64748b'; ctx.font = '9px monospace'; ctx.textAlign = 'left';
             ctx.fillText(formatDisplayDate(plotPoints[0].date), padding.left, height - 6);
-            ctx.textAlign = 'right';
-            ctx.fillText(formatDisplayDate(plotPoints[plotPoints.length - 1].date), width - padding.right, height - 6);
+            ctx.textAlign = 'right'; ctx.fillText(formatDisplayDate(plotPoints[plotPoints.length - 1].date), width - padding.right, height - 6);
 
-            const hitNodes = plotPoints.map((pt, i) => ({
-                x: toX(i),
-                y: toY(pt.luck),
-                ...pt
-            }));
-
-            canvas.onmousemove = function(e) {
+            const hitNodes = plotPoints.map((point, index) => ({ x: toX(index), y: toY(point.luck), ...point }));
+            canvas.onmousemove = function(event) {
                 if (!tooltip) return;
-                const r = canvas.getBoundingClientRect();
-                const mx = e.clientX - r.left;
-                const my = e.clientY - r.top;
-
-                let nearest = null;
-                let bestDist = 18;
-                hitNodes.forEach(n => {
-                    const d = Math.hypot(mx - n.x, my - n.y);
-                    if (d < bestDist) {
-                        bestDist = d;
-                        nearest = n;
-                    }
+                const bounds = canvas.getBoundingClientRect();
+                const mx = event.clientX - bounds.left;
+                const my = event.clientY - bounds.top;
+                let nearest = null; let bestDistance = 18;
+                hitNodes.forEach(node => {
+                    const distance = Math.hypot(mx - node.x, my - node.y);
+                    if (distance < bestDistance) { bestDistance = distance; nearest = node; }
                 });
-
-                if (nearest) {
-                    const pointLabel = rollingWindow
-                        ? 'Last ' + nearest.windowPacks + ' packs ending at #' + nearest.index
-                        : 'Pack #' + nearest.index;
-                    tooltip.innerHTML =
-                        '<div class="font-bold text-slate-200">' + pointLabel + ' (' + formatDisplayDate(nearest.date) + ')</div>' +
-                        '<div class="text-emerald-400 font-bold">Luck: ' + nearest.luck.toFixed(1) + '%</div>' +
-                        '<div class="text-slate-400">High-Rarity: ' + nearest.actualHigh + ' / ' + nearest.expectedHigh.toFixed(1) + '</div>';
-                    tooltip.classList.remove('hidden');
-                    let lx = nearest.x - tooltip.offsetWidth / 2;
-                    let ly = nearest.y - tooltip.offsetHeight - 8;
-                    if (lx < 4) lx = 4;
-                    if (lx + tooltip.offsetWidth > r.width - 4) lx = r.width - tooltip.offsetWidth - 4;
-                    if (ly < 4) ly = nearest.y + 8;
-                    tooltip.style.left = `${lx}px`;
-                    tooltip.style.top = `${ly}px`;
-                } else {
-                    tooltip.classList.add('hidden');
-                }
+                if (!nearest) { tooltip.classList.add('hidden'); return; }
+                tooltip.innerHTML = `
+                    <div class="font-bold text-slate-200">Pack #${nearest.index} (${formatDisplayDate(nearest.date)})</div>
+                    <div class="text-emerald-400 font-bold">Luck: ${nearest.luck.toFixed(1)}%</div>
+                    <div class="text-slate-400">High-Rarity: ${nearest.actualHigh} / ${nearest.expectedHigh.toFixed(1)}</div>
+                    <div class="text-slate-500">Window: ${nearest.windowPacks} pack(s)</div>
+                `;
+                tooltip.classList.remove('hidden');
+                let left = nearest.x - tooltip.offsetWidth / 2;
+                let top = nearest.y - tooltip.offsetHeight - 8;
+                if (left < 4) left = 4;
+                if (left + tooltip.offsetWidth > bounds.width - 4) left = bounds.width - tooltip.offsetWidth - 4;
+                if (top < 4) top = nearest.y + 8;
+                tooltip.style.left = `${left}px`; tooltip.style.top = `${top}px`;
             };
-
-            canvas.onmouseleave = function() {
-                if (tooltip) tooltip.classList.add('hidden');
-            };
+            canvas.onmouseleave = () => { if (tooltip) tooltip.classList.add('hidden'); };
         }
 
-        function renderPackTierLuckTable(pulls) {
-            const tbody = document.getElementById('pack-tier-luck-body');
+function setLuckTimelineMode(mode) {
+            if (!['cumulative', 'rolling20', 'rolling50'].includes(mode)) return;
+            luckTimelineMode = mode;
+            renderLuckTimelineCanvas(cachedAllPulls);
+        }
+
+        function renderPackTierLuckTable(pullsList) {
+            const tbody = document.getElementById('pack-tier-luck-table-body');
             if (!tbody) return;
-            if (!pulls || pulls.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="7" class="p-4 text-center text-slate-500">No data available</td></tr>';
+            const byPackType = {};
+            (pullsList || []).forEach(pull => {
+                const packType = canonicalPackType(pull.pack_type) || 'Unknown';
+                if (!byPackType[packType]) byPackType[packType] = [];
+                byPackType[packType].push(pull);
+            });
+            const rows = Object.entries(byPackType).map(([packType, packPulls]) => {
+                const groups = {};
+                packPulls.forEach(pull => {
+                    const groupId = pull.pack_group_id || pull.id;
+                    if (!groups[groupId]) groups[groupId] = [];
+                    groups[groupId].push(pull);
+                });
+                const packGroups = Object.values(groups);
+                const expected = computeExpectedCountsForPulls(packPulls);
+                const expectedHigh = (expected.Legendary || 0) + (expected.Epic || 0) + (expected['Ultra Rare'] || 0);
+                const actualHigh = packPulls.filter(p => ['Legendary', 'Epic', 'Ultra Rare'].includes(p.car_rarity)).length;
+                const avgPeakRq = packGroups.length
+                    ? packGroups.reduce((sum, group) => sum + Math.max(0, ...group.map(p => Number(p.car_rq) || 0)), 0) / packGroups.length
+                    : 0;
+                return { packType, packs: packGroups.length, cards: packPulls.length, actualHigh, expectedHigh, luck: expectedHigh > 0 ? (actualHigh / expectedHigh) * 100 : null, avgPeakRq };
+            }).sort((a, b) => b.packs - a.packs || a.packType.localeCompare(b.packType));
+
+            if (!rows.length) {
+                tbody.innerHTML = '<tr><td colspan="7" class="p-4 text-center text-slate-500">No pack data available</td></tr>';
                 return;
             }
-
-            const byPackType = {};
-            const packGroups = {};
-            pulls.forEach(pull => {
-                const groupId = pull.pack_group_id || pull.id;
-                if (!packGroups[groupId]) packGroups[groupId] = [];
-                packGroups[groupId].push(pull);
-            });
-
-            Object.values(packGroups).forEach(packPulls => {
-                const packType = canonicalPackType(packPulls[0].pack_type) || 'Unknown';
-                if (!byPackType[packType]) {
-                    byPackType[packType] = {
-                        packType: packType,
-                        packs: 0,
-                        cards: 0,
-                        actualHigh: 0,
-                        expectedHigh: 0,
-                        peakRqTotal: 0
-                    };
-                }
-                const stats = byPackType[packType];
-                stats.packs++;
-                stats.cards += packPulls.length;
-                stats.actualHigh += packPulls.filter(pull =>
-                    ['Legendary', 'Epic', 'Ultra Rare'].includes(pull.car_rarity)
-                ).length;
-                const expected = computeExpectedCountsForPulls(packPulls);
-                stats.expectedHigh += (expected.Legendary || 0) + (expected.Epic || 0) + (expected['Ultra Rare'] || 0);
-                stats.peakRqTotal += Math.max(0, ...packPulls.map(pull => Number(pull.car_rq) || 0));
-            });
-
-            const ordered = Object.values(byPackType).sort((a, b) => b.packs - a.packs || a.packType.localeCompare(b.packType));
-            tbody.innerHTML = ordered.map(stats => {
-                const luck = stats.expectedHigh > 0 ? (stats.actualHigh / stats.expectedHigh) * 100 : null;
-                const luckClass = luck === null ? 'text-slate-500' : (luck >= 100 ? 'text-emerald-400' : 'text-amber-300');
-                const luckText = luck === null ? '—' : luck.toFixed(1) + '%';
-                const avgPeak = stats.packs > 0 ? (stats.peakRqTotal / stats.packs).toFixed(1) : '—';
-                return '<tr class="hover:bg-slate-800/50 transition">' +
-                    '<td class="py-2.5 px-3 font-medium text-slate-100">' + escapeHtmlText(stats.packType) + '</td>' +
-                    '<td class="py-2.5 px-3 text-right font-mono">' + stats.packs + '</td>' +
-                    '<td class="py-2.5 px-3 text-right font-mono">' + stats.cards + '</td>' +
-                    '<td class="py-2.5 px-3 text-right font-mono">' + stats.actualHigh + '</td>' +
-                    '<td class="py-2.5 px-3 text-right font-mono">' + stats.expectedHigh.toFixed(1) + '</td>' +
-                    '<td class="py-2.5 px-3 text-right font-mono font-bold ' + luckClass + '">' + luckText + '</td>' +
-                    '<td class="py-2.5 px-3 text-right font-mono">' + avgPeak + '</td>' +
-                    '</tr>';
+            tbody.innerHTML = rows.map(row => {
+                const luckClass = row.luck === null ? 'text-slate-500' : (row.luck >= 100 ? 'text-emerald-400' : 'text-amber-400');
+                return `
+                    <tr class="hover:bg-slate-800/50 transition">
+                        <td class="py-2.5 px-3 font-medium text-slate-100">${escapeHtmlText(row.packType)}</td>
+                        <td class="py-2.5 px-3 text-right font-mono">${row.packs}</td>
+                        <td class="py-2.5 px-3 text-right font-mono">${row.cards}</td>
+                        <td class="py-2.5 px-3 text-right font-mono">${row.actualHigh}</td>
+                        <td class="py-2.5 px-3 text-right font-mono">${row.expectedHigh.toFixed(1)}</td>
+                        <td class="py-2.5 px-3 text-right font-mono font-bold ${luckClass}">${row.luck === null ? '—' : `${row.luck.toFixed(1)}%`}</td>
+                        <td class="py-2.5 px-3 text-right font-mono">${row.avgPeakRq.toFixed(1)}</td>
+                    </tr>
+                `;
             }).join('');
         }
 
@@ -1378,7 +1195,6 @@ const APP_PIN = "0408";
             }
 
             const totalCards = allData.length;
-            renderPackTierLuckTable(allData);
 
             const packGroups = {};
             allData.forEach(pull => {
@@ -1481,6 +1297,7 @@ const APP_PIN = "0408";
 
             // Render charts
             renderLuckTimelineCanvas(allData);
+            renderPackTierLuckTable(allData);
             renderRqAnalyticsCanvas(allData);
 
             const actualCounts = { "Legendary": 0, "Epic": 0, "Ultra Rare": 0, "Super Rare": 0, "Rare": 0, "Uncommon": 0, "Common": 0 };
@@ -2269,7 +2086,7 @@ const APP_PIN = "0408";
                 const pageGroups = filteredMatchedPackGroups.slice(startIdx, endIdx);
                 container.innerHTML = pageGroups.map(group => {
                     const sample = group.pulls[0];
-                    const safeGroupId = escapeJsInAttr(group.groupId);
+                    const safePackGroupId = escapeJsInAttr(group.groupId);
                     const sortedCards = [...group.pulls].sort((a, b) => (a.slot_number || 0) - (b.slot_number || 0));
                     const totalPackRq = sortedCards.reduce((sum, c) => sum + (c.car_rq || 0), 0);
                     const bestCard = [...sortedCards].sort((a, b) => (b.car_rq || 0) - (a.car_rq || 0))[0];
@@ -2316,8 +2133,8 @@ const APP_PIN = "0408";
                                     <span class="text-slate-400">${sortedCards.length} ${sortedCards.length === 1 ? 'card' : 'cards'}</span>
                                     <span class="text-slate-400">Total RQ: <strong class="text-slate-200">${totalPackRq}</strong></span>
                                     <span class="px-2 py-0.5 rounded text-[10px] font-semibold ${bestCfg.badge}">Peak: RQ ${bestCard.car_rq || 0}</span>
-                                    <button onclick="openEditPackModal('${safeGroupId}')" class="text-emerald-400 hover:text-emerald-300 px-2 py-1 rounded bg-slate-800 border border-slate-700 transition">Edit Pack</button>
-                                    <button onclick="deletePack('${safeGroupId}')" class="text-red-400 hover:text-red-300 px-2 py-1 rounded bg-slate-800 border border-slate-700 transition">Delete Pack</button>
+                                    <button onclick="openEditPackModal('${safePackGroupId}')" class="px-2 py-1 rounded bg-slate-800 border border-slate-700 text-emerald-300 hover:bg-slate-700 transition">Edit Pack</button>
+                                    <button onclick="deletePack('${safePackGroupId}')" class="px-2 py-1 rounded bg-slate-800 border border-slate-700 text-red-300 hover:bg-slate-700 transition">Delete Pack</button>
                                 </div>
                             </div>
                             <div class="grid grid-cols-1 md:grid-cols-2 gap-1.5">
@@ -2594,154 +2411,7 @@ const APP_PIN = "0408";
             renderFilteredResultsList();
         }
 
-        async function fetchPackRowsForManagement(groupId) {
-            const groupedResult = await db.from('pulls').select('*').eq('pack_group_id', groupId);
-            if (groupedResult.error) throw groupedResult.error;
-            if (groupedResult.data && groupedResult.data.length > 0) {
-                return { rows: groupedResult.data, usesGroupId: true };
-            }
-            const singleResult = await db.from('pulls').select('*').eq('id', groupId);
-            if (singleResult.error) throw singleResult.error;
-            return { rows: singleResult.data || [], usesGroupId: false };
-        }
-
-        function togglePackEditFlavourField() {
-            const regular = document.getElementById('pack-edit-regular').value === 'Yes';
-            const container = document.getElementById('pack-edit-flavour-container');
-            const flavourInput = document.getElementById('pack-edit-flavour');
-            if (regular) {
-                container.classList.add('hidden');
-                flavourInput.value = '';
-                flavourInput.required = false;
-            } else {
-                container.classList.remove('hidden');
-                flavourInput.required = true;
-            }
-        }
-
-        async function openEditPackModal(groupId) {
-            try {
-                const result = await fetchPackRowsForManagement(groupId);
-                if (!result.rows.length) {
-                    alert('This pack could not be found in the active database.');
-                    return;
-                }
-                currentEditPackGroupId = groupId;
-                currentEditPackUsesGroupId = result.usesGroupId;
-                currentEditPackRows = result.rows;
-
-                const sample = result.rows[0];
-                const subtype = String(sample.pack_subtype || '').trim();
-                const isRegular = !subtype || subtype.toLowerCase() === 'regular';
-                document.getElementById('pack-edit-date').value = sample.date || '';
-                document.getElementById('pack-edit-pack-type').value = canonicalPackType(sample.pack_type) || '';
-                document.getElementById('pack-edit-obtained').value = sample.obtained || '';
-                document.getElementById('pack-edit-regular').value = isRegular ? 'Yes' : 'No';
-                document.getElementById('pack-edit-flavour').value = isRegular ? '' : subtype;
-                togglePackEditFlavourField();
-                document.getElementById('edit-pack-modal').classList.remove('hidden');
-                packEditTypeDropdown.close();
-                packEditObtainedDropdown.close();
-                packEditFlavourDropdown.close();
-            } catch (error) {
-                alert('Could not load pack details: ' + error.message);
-            }
-        }
-
-        function closeEditPackModal() {
-            currentEditPackGroupId = null;
-            currentEditPackUsesGroupId = false;
-            currentEditPackRows = [];
-            document.getElementById('edit-pack-modal').classList.add('hidden');
-            packEditTypeDropdown.close();
-            packEditObtainedDropdown.close();
-            packEditFlavourDropdown.close();
-        }
-
-        async function refreshPullViews() {
-            cachedAllPulls = [];
-            await loadPulls();
-            const filteredVisible = !document.getElementById('tab-content-filtered').classList.contains('hidden');
-            const analyticsVisible = !document.getElementById('tab-content-analytics').classList.contains('hidden');
-            const calendarVisible = !document.getElementById('tab-content-calendar').classList.contains('hidden');
-            if (filteredVisible) {
-                await fetchAllDatabasePulls();
-                await loadFilteredStats();
-            }
-            if (analyticsVisible) await loadAnalyticsData();
-            if (calendarVisible) await loadCalendarData();
-        }
-
-        async function saveEditedPack() {
-            if (!currentEditPackGroupId) return;
-            const date = document.getElementById('pack-edit-date').value;
-            const packType = canonicalPackType(document.getElementById('pack-edit-pack-type').value);
-            const obtained = document.getElementById('pack-edit-obtained').value.trim();
-            const regular = document.getElementById('pack-edit-regular').value;
-            const flavour = document.getElementById('pack-edit-flavour').value.trim();
-
-            if (!date || !packType || !obtained) {
-                alert('Please complete the date, pack type and obtained fields.');
-                return;
-            }
-            if (regular === 'No' && !flavour) {
-                alert('Please enter a collection flavour for a special pack.');
-                return;
-            }
-
-            const subtype = regular === 'Yes' ? 'Regular' : flavour;
-            const payload = {
-                date: date,
-                pack_type: packType,
-                obtained: obtained,
-                pack_subtype: subtype
-            };
-
-            const saveButton = document.getElementById('pack-edit-save-btn');
-            saveButton.disabled = true;
-            saveButton.textContent = 'Saving...';
-            try {
-                let updateQuery = db.from('pulls').update(payload);
-                updateQuery = currentEditPackUsesGroupId
-                    ? updateQuery.eq('pack_group_id', currentEditPackGroupId)
-                    : updateQuery.eq('id', currentEditPackGroupId);
-                const result = await updateQuery;
-                if (result.error) throw result.error;
-
-                packEditTypeDropdown.addOption(packType);
-                packEditObtainedDropdown.addOption(obtained);
-                if (regular === 'No') packEditFlavourDropdown.addOption(flavour);
-                closeEditPackModal();
-                await refreshPullViews();
-            } catch (error) {
-                alert('Could not update pack: ' + error.message);
-            } finally {
-                saveButton.disabled = false;
-                saveButton.textContent = 'Save Pack Changes';
-            }
-        }
-
-        async function deletePack(groupId) {
-            if (!confirm('Delete this entire pack and all of its cards? This can be undone with the Undo button.')) return;
-            try {
-                const result = await fetchPackRowsForManagement(groupId);
-                const rows = result.rows;
-                if (!rows.length) {
-                    alert('This pack could not be found in the active database.');
-                    return;
-                }
-                const ids = rows.map(row => row.id);
-                const deleteResult = await db.from('pulls').delete().in('id', ids);
-                if (deleteResult.error) throw deleteResult.error;
-
-                setLastAction('DELETE_PACK', rows, 'Delete Pack (' + (rows[0].pack_type || 'Pack') + ', ' + rows.length + ' cards)');
-                await refreshPullViews();
-            } catch (error) {
-                alert('Could not delete pack: ' + error.message);
-            }
-        }
-
-                function renderTableRows(rows) {
+        function renderTableRows(rows) {
             let lastPackGroupId = null;
             let packColorToggle = false;
 
@@ -2759,13 +2429,6 @@ const APP_PIN = "0408";
                 const safeSubtype = escapeJsInAttr(pull.pack_subtype);
                 const safeRarity = escapeJsInAttr(pull.car_rarity);
                 const safeCarId = escapeJsInAttr(pull.car_id);
-                const duplicateBadge = pull.duplicateStatus
-                    ? '<span class="ml-2 inline-block text-[9px] font-mono px-1.5 py-0.5 rounded border ' +
-                        (pull.duplicateStatus === 'NEW'
-                            ? 'text-emerald-400 border-emerald-700/60'
-                            : 'text-amber-300 border-amber-700/60') + '">' +
-                        escapeHtmlText(pull.duplicateStatus) + '</span>'
-                    : '';
 
                 let currentBorderClass = '';
                 if (pull.pack_group_id) {
@@ -2789,7 +2452,8 @@ const APP_PIN = "0408";
                         <td class="py-2.5 px-3 whitespace-nowrap text-slate-300">${escapeHtmlText(pull.obtained || '-')}</td>
                         <td class="py-2.5 px-3 whitespace-nowrap">${escapeHtmlText(pull.pack_subtype || '-')}</td>
                         <td class="py-2.5 px-3 font-medium text-slate-100 min-w-[160px]">
-                            <span>${escapeHtmlText(pull.car_name || 'N/A')}${duplicateBadge}</span>
+                            <span>${escapeHtmlText(pull.car_name || 'N/A')}</span>
+                            ${getDuplicateBadge(pull.duplicatePriorCount)}
                         </td>
                         <td class="py-2.5 px-3 font-mono text-right pr-4 ${classes.text}">${pull.car_rq || '-'}</td>
                         <td class="py-2.5 px-3">
@@ -2808,7 +2472,131 @@ const APP_PIN = "0408";
             }).join('');
         }
 
-        function openEditModal(pullId, date, packType, obtained, packSubtype, carName, carRarity, carRq, carId) {
+let packEditTypeDropdown, packEditObtainedDropdown, packEditFlavourDropdown;
+
+        function togglePackEditFlavour() {
+            const isRegular = document.getElementById('pack-edit-regular').value === 'Yes';
+            const container = document.getElementById('pack-edit-flavour-container');
+            const flavourInput = document.getElementById('pack-edit-flavour');
+            if (isRegular) {
+                container.classList.add('hidden');
+                flavourInput.value = '';
+                flavourInput.required = false;
+            } else {
+                container.classList.remove('hidden');
+                flavourInput.required = true;
+            }
+        }
+
+        function openEditPackModal(groupId) {
+            const group = filteredMatchedPackGroups.find(item => String(item.groupId) === String(groupId));
+            if (!group || !group.pulls || !group.pulls.length) {
+                alert('Could not find this pack in the current results. Refresh Pack Search and try again.');
+                return;
+            }
+            const sample = group.pulls[0];
+            currentEditPackGroupId = String(groupId);
+            currentEditPackUsesGroupId = Boolean(sample.pack_group_id);
+
+            document.getElementById('pack-edit-date').value = sample.date || '';
+            document.getElementById('pack-edit-type').value = canonicalPackType(sample.pack_type) || '';
+            document.getElementById('pack-edit-obtained').value = sample.obtained || '';
+            const rawSubtype = String(sample.pack_subtype || '').trim();
+            const isRegular = !rawSubtype || rawSubtype.toLowerCase() === 'regular';
+            document.getElementById('pack-edit-regular').value = isRegular ? 'Yes' : 'No';
+            document.getElementById('pack-edit-flavour').value = isRegular ? '' : rawSubtype;
+            togglePackEditFlavour();
+            document.getElementById('edit-pack-modal').classList.remove('hidden');
+            document.getElementById('pack-edit-date').focus();
+        }
+
+        function closeEditPackModal() {
+            currentEditPackGroupId = null;
+            currentEditPackUsesGroupId = false;
+            document.getElementById('edit-pack-modal').classList.add('hidden');
+        }
+
+        async function fetchCurrentPackRows() {
+            if (!currentEditPackGroupId) throw new Error('No pack selected.');
+            let query = db.from('pulls').select('*').or('is_legacy.is.null,is_legacy.eq.false');
+            query = currentEditPackUsesGroupId
+                ? query.eq('pack_group_id', currentEditPackGroupId)
+                : query.eq('id', currentEditPackGroupId);
+            const { data, error } = await query.order('slot_number', { ascending: true });
+            if (error) throw new Error(error.message);
+            if (!data || !data.length) throw new Error('No active cards were found for this pack.');
+            return data;
+        }
+
+        async function saveEditedPack() {
+            const date = document.getElementById('pack-edit-date').value;
+            const packType = canonicalPackType(document.getElementById('pack-edit-type').value);
+            const obtained = document.getElementById('pack-edit-obtained').value.trim();
+            const isRegular = document.getElementById('pack-edit-regular').value === 'Yes';
+            const flavour = document.getElementById('pack-edit-flavour').value.trim();
+            if (!date || !packType || !obtained) { alert('Please complete Date, Pack Type and Obtained.'); return; }
+            if (!isRegular && !flavour) { alert('Please enter a collection flavour for a non-regular pack.'); return; }
+
+            const saveButton = document.getElementById('pack-edit-save');
+            saveButton.disabled = true;
+            saveButton.textContent = 'Saving...';
+            try {
+                const oldRows = await fetchCurrentPackRows();
+                const newSubtype = isRegular ? 'Regular' : flavour;
+                const rowIds = oldRows.map(row => row.id);
+                const { data, error } = await db.from('pulls')
+                    .update({ date, pack_type: packType, obtained, pack_subtype: newSubtype })
+                    .in('id', rowIds)
+                    .select('id');
+                if (error) throw new Error(error.message);
+                if (!data || data.length !== oldRows.length) {
+                    throw new Error(`Supabase confirmed ${data ? data.length : 0} of ${oldRows.length} card updates. Please refresh and check the pack before trying again.`);
+                }
+
+                packTypeDropdown.addOption(packType);
+                obtainedDropdown.addOption(obtained);
+                if (!isRegular) flavourDropdown.addOption(flavour);
+                setLastAction('EDIT_PACK', oldRows, `Edit pack (${packType})`);
+                closeEditPackModal();
+                await refreshAfterPullMutation(true);
+            } catch (error) {
+                alert('Could not update the pack: ' + error.message);
+            } finally {
+                saveButton.disabled = false;
+                saveButton.textContent = 'Save Pack Changes';
+            }
+        }
+
+        async function deletePack(groupId) {
+            const group = filteredMatchedPackGroups.find(item => String(item.groupId) === String(groupId));
+            if (!group || !group.pulls || !group.pulls.length) {
+                alert('Could not find this pack in the current results. Refresh Pack Search and try again.');
+                return;
+            }
+            const sample = group.pulls[0];
+            const usesGroupId = Boolean(sample.pack_group_id);
+            try {
+                let query = db.from('pulls').select('*').or('is_legacy.is.null,is_legacy.eq.false');
+                query = usesGroupId ? query.eq('pack_group_id', groupId) : query.eq('id', groupId);
+                const { data: rows, error: fetchError } = await query.order('slot_number', { ascending: true });
+                if (fetchError) throw new Error(fetchError.message);
+                if (!rows || !rows.length) throw new Error('No active cards were found for this pack.');
+                const countLabel = rows.length === 1 ? 'card' : 'cards';
+                if (!confirm(`Delete this entire pack? The pack contains ${rows.length} ${countLabel}. You can use Undo immediately afterwards to restore it.`)) return;
+                const { data: deletedRows, error: deleteError } = await db.from('pulls')
+                    .delete().in('id', rows.map(row => row.id)).select('id');
+                if (deleteError) throw new Error(deleteError.message);
+                if (!deletedRows || deletedRows.length !== rows.length) {
+                    throw new Error(`Supabase confirmed deletion of ${deletedRows ? deletedRows.length : 0} of ${rows.length} cards. Check the database before trying again.`);
+                }
+                setLastAction('DELETE_PACK', rows, `Delete pack (${canonicalPackType(sample.pack_type)})`);
+                await refreshAfterPullMutation(true);
+            } catch (error) {
+                alert('Could not delete the pack: ' + error.message);
+            }
+        }
+
+                function openEditModal(pullId, date, packType, obtained, packSubtype, carName, carRarity, carRq, carId) {
             currentEditPullId = pullId;
             pendingEditSelection = { id: carId, name: carName, rarity: carRarity, rq: carRq };
 
@@ -2837,110 +2625,59 @@ const APP_PIN = "0408";
         }
 
         async function searchCarsForEdit() {
-            const query = document.getElementById('edit-car-search').value.trim();
+            const input = document.getElementById('edit-car-search');
+            const query = input.value.trim();
             const container = document.getElementById('edit-car-results');
-            editCarSearchRequestSequence++;
-            const requestId = editCarSearchRequestSequence;
-
-            if (query.length < 2) {
-                editCarSuggestionState = { cars: [], selectedIndex: -1 };
-                container.classList.add('hidden');
-                return;
-            }
-
-            const result = await db.from('cars')
+            const requestId = ++editCarSearchRequestId;
+            if (query.length < 2) { container.classList.add('hidden'); return; }
+            container.innerHTML = '<div class="p-2 text-xs text-slate-500">Searching cars...</div>';
+            container.classList.remove('hidden');
+            const { data, error } = await db.from('cars')
                 .select('id, name, rarity, rq')
-                .ilike('name', '%' + query + '%')
+                .ilike('name', `%${query}%`)
                 .order('rq', { ascending: false })
                 .limit(300);
-            if (requestId !== editCarSearchRequestSequence) return;
-            if (result.error) {
-                container.innerHTML = '<div class="p-2 text-xs text-red-400">Car search failed: ' + escapeHtmlText(result.error.message) + '</div>';
-                container.classList.remove('hidden');
-                return;
+            if (requestId !== editCarSearchRequestId || input.value.trim() !== query) return;
+            if (error) {
+                container.innerHTML = `<div class="p-2 text-xs text-red-400">Car search failed: ${escapeHtmlText(error.message)}</div>`; return;
             }
-            const data = result.data || [];
-            if (!data.length) {
-                editCarSuggestionState = { cars: [], selectedIndex: -1 };
-                container.innerHTML = '<div class="p-2 text-xs text-slate-500">No matching cars found</div>';
-                container.classList.remove('hidden');
-                return;
+            if (!data || !data.length) {
+                container.innerHTML = '<div class="p-2 text-xs text-slate-500">No matching cars found</div>'; return;
             }
-
-            let counts = null;
-            try {
-                counts = await fetchCarPullCounts(data);
-            } catch (error) {
-                console.warn('Could not retrieve live duplicate counts:', error.message);
-            }
-            if (requestId !== editCarSearchRequestSequence) return;
-
-            container.innerHTML = data.map((car, index) => {
+            container.innerHTML = '';
+            data.forEach(car => {
                 const classes = getRarityClass(car.rarity);
-                const count = getCarPullCount(counts, car);
-                const badge = count === null
-                    ? '<span class="text-[9px] text-slate-500 border border-slate-700 rounded px-1.5 py-0.5">CHECK</span>'
-                    : count === 0
-                        ? '<span class="text-[9px] text-emerald-400 border border-emerald-700/60 rounded px-1.5 py-0.5">NEW</span>'
-                        : '<span class="text-[9px] text-amber-300 border border-amber-700/60 rounded px-1.5 py-0.5">DUP ×' + count + '</span>';
-                return '<div data-edit-car-index="' + index + '" class="dropdown-option-row p-2 cursor-pointer text-xs flex justify-between items-center gap-2 border-b border-slate-800 last:border-0 rounded">' +
-                    '<span class="text-slate-100 font-medium min-w-0 truncate">' + escapeHtmlText(car.name) + '</span>' +
-                    '<span class="flex items-center gap-2 shrink-0">' + badge +
-                    '<span class="font-mono ' + classes.text + '">RQ ' + (car.rq || 0) + ' • ' + escapeHtmlText(car.rarity) + '</span></span></div>';
-            }).join('');
-
-            editCarSuggestionState = { cars: data, selectedIndex: 0 };
-            container.querySelectorAll('[data-edit-car-index]').forEach(row => {
-                const index = Number(row.dataset.editCarIndex);
-                row.onmousedown = event => {
+                const row = document.createElement('button');
+                row.type = 'button';
+                row.className = 'car-suggestion-row w-full p-2 text-left cursor-pointer text-xs flex justify-between items-center gap-2 border-b border-slate-800 last:border-0 rounded';
+                row.setAttribute('role', 'option');
+                row.innerHTML = `<span class="text-slate-100 font-medium">${escapeHtmlText(car.name)}</span><span class="font-mono ${classes.text}">RQ ${car.rq} • ${escapeHtmlText(car.rarity)}</span>`;
+                row._car = car;
+                row.addEventListener('mousedown', event => event.preventDefault());
+                row.addEventListener('click', event => {
                     event.preventDefault();
-                    const car = data[index];
                     selectReplacementCar(car.id, car.name, car.rarity, car.rq);
-                };
+                });
+                container.appendChild(row);
             });
-            updateEditCarSuggestionHighlight(0);
-            container.classList.remove('hidden');
+            editCarSuggestionIndex = 0;
+            moveEditCarSuggestionHighlight(0);
         }
 
-        function updateEditCarSuggestionHighlight(index) {
-            editCarSuggestionState.selectedIndex = index;
+function moveEditCarSuggestionHighlight(nextIndex) {
             const container = document.getElementById('edit-car-results');
-            const rows = Array.from(container.querySelectorAll('[data-edit-car-index]'));
-            rows.forEach((row, rowIndex) => {
-                row.classList.toggle('dropdown-option-highlight', rowIndex === index);
-                row.setAttribute('aria-selected', rowIndex === index ? 'true' : 'false');
+            const rows = Array.from(container.querySelectorAll('.car-suggestion-row'));
+            if (!rows.length) return;
+            editCarSuggestionIndex = Math.max(0, Math.min(nextIndex, rows.length - 1));
+            rows.forEach((row, index) => {
+                row.classList.toggle('car-suggestion-highlighted', index === editCarSuggestionIndex);
+                if (index === editCarSuggestionIndex) row.scrollIntoView({ block: 'nearest' });
             });
-            if (rows[index]) rows[index].scrollIntoView({ block: 'nearest' });
-        }
-
-        function handleEditCarSearchKeydown(event) {
-            const container = document.getElementById('edit-car-results');
-            const state = editCarSuggestionState;
-            if (event.key === 'Escape') {
-                if (!container.classList.contains('hidden')) {
-                    event.preventDefault();
-                    container.classList.add('hidden');
-                }
-                return;
-            }
-            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Enter') return;
-            if (container.classList.contains('hidden') || !state.cars.length) return;
-            event.preventDefault();
-            if (event.key === 'Enter') {
-                const index = state.selectedIndex >= 0 ? state.selectedIndex : 0;
-                const car = state.cars[index];
-                if (car) selectReplacementCar(car.id, car.name, car.rarity, car.rq);
-                return;
-            }
-            const direction = event.key === 'ArrowDown' ? 1 : -1;
-            const next = state.selectedIndex < 0
-                ? (direction > 0 ? 0 : state.cars.length - 1)
-                : (state.selectedIndex + direction + state.cars.length) % state.cars.length;
-            updateEditCarSuggestionHighlight(next);
         }
 
                 function selectReplacementCar(id, name, rarity, rq) {
             pendingEditSelection = { id, name, rarity, rq };
+            document.getElementById('edit-car-search').value = `${name} (RQ ${rq})`;
             document.getElementById('preview-car-name').textContent = `${name} (RQ ${rq})`;
 
             const badge = document.getElementById('preview-car-badge');
@@ -2949,69 +2686,35 @@ const APP_PIN = "0408";
             badge.className = `px-2 py-0.5 rounded text-[10px] font-semibold ${classes.badge}`;
 
             document.getElementById('edit-car-results').classList.add('hidden');
-            editCarSuggestionState = { cars: [], selectedIndex: -1 };
-            document.getElementById('confirm-edit-btn').focus();
         }
 
         async function saveEditedEntry() {
             if (!currentEditPullId) return;
-
             const updatedDate = document.getElementById('edit-date').value;
             const updatedPackType = canonicalPackType(document.getElementById('edit-pack-type').value);
             const updatedObtained = document.getElementById('edit-obtained').value.trim();
             const updatedSubtype = document.getElementById('edit-pack-subtype').value.trim();
-
-            const updatePayload = {
-                date: updatedDate,
-                pack_type: updatedPackType,
-                obtained: updatedObtained,
-                pack_subtype: updatedSubtype
-            };
-
+            const updatePayload = { date: updatedDate, pack_type: updatedPackType, obtained: updatedObtained, pack_subtype: updatedSubtype };
             if (pendingEditSelection) {
                 updatePayload.car_id = pendingEditSelection.id;
                 updatePayload.car_name = pendingEditSelection.name;
                 updatePayload.car_rarity = pendingEditSelection.rarity;
                 updatePayload.car_rq = pendingEditSelection.rq;
             }
-
             const { error } = await db.from('pulls').update(updatePayload).eq('id', currentEditPullId);
-
-            if (error) {
-                alert('Error updating pull: ' + error.message);
-            } else {
-                cachedAllPulls = [];
-                closeEditModal();
-                loadPulls();
-                if (!document.getElementById('tab-content-filtered').classList.contains('hidden')) {
-                    await fetchAllDatabasePulls();
-                    loadFilteredStats();
-                }
-            }
+            if (error) alert('Error updating pull: ' + error.message);
+            else { closeEditModal(); await refreshAfterPullMutation(); }
         }
 
         async function deletePull(id) {
             if (!confirm('Are you sure you want to delete this logged pull?')) return;
-
             const { data: rowData, error: fetchError } = await db.from('pulls').select('*').eq('id', id).single();
-
-            if (fetchError || !rowData) {
-                alert('Error fetching record for deletion.');
-                return;
-            }
-
+            if (fetchError || !rowData) { alert('Error fetching record for deletion.'); return; }
             const { error } = await db.from('pulls').delete().eq('id', id);
-
-            if (error) {
-                alert('Error deleting pull: ' + error.message);
-            } else {
-                cachedAllPulls = [];
+            if (error) alert('Error deleting pull: ' + error.message);
+            else {
                 setLastAction('DELETE_ROW', [rowData], `Delete (${rowData.car_name})`);
-                loadPulls();
-                if (!document.getElementById('tab-content-filtered').classList.contains('hidden')) {
-                    await fetchAllDatabasePulls();
-                    loadFilteredStats();
-                }
+                await refreshAfterPullMutation();
             }
         }
 
@@ -3027,15 +2730,113 @@ const APP_PIN = "0408";
         packTypeDropdown = new CustomDropdown({ inputId: 'pack-type', dropdownId: 'pack-type-dropdown', storageKey: 'savedPackTypes_v2', defaultOptions: DEFAULT_PACK_TYPES, nextFocusId: 'obtained' });
         obtainedDropdown = new CustomDropdown({ inputId: 'obtained', dropdownId: 'obtained-dropdown', storageKey: 'savedObtainedOptions_v1', defaultOptions: DEFAULT_OBTAINED_OPTIONS, nextFocusId: 'regular-pack' });
         flavourDropdown = new CustomDropdown({ inputId: 'pack-subtype', dropdownId: 'pack-subtype-dropdown', storageKey: 'savedFlavours_v2', defaultOptions: DEFAULT_FLAVOUR_OPTIONS, nextFocusId: 'slot-input-0' });
-        packEditTypeDropdown = new CustomDropdown({ inputId: 'pack-edit-pack-type', dropdownId: 'pack-edit-pack-type-dropdown', storageKey: 'savedPackTypes_v2', defaultOptions: DEFAULT_PACK_TYPES, nextFocusId: 'pack-edit-obtained' });
+        packEditTypeDropdown = new CustomDropdown({ inputId: 'pack-edit-type', dropdownId: 'pack-edit-type-dropdown', storageKey: 'savedPackTypes_v2', defaultOptions: DEFAULT_PACK_TYPES, nextFocusId: 'pack-edit-obtained' });
         packEditObtainedDropdown = new CustomDropdown({ inputId: 'pack-edit-obtained', dropdownId: 'pack-edit-obtained-dropdown', storageKey: 'savedObtainedOptions_v1', defaultOptions: DEFAULT_OBTAINED_OPTIONS, nextFocusId: 'pack-edit-regular' });
-        packEditFlavourDropdown = new CustomDropdown({ inputId: 'pack-edit-flavour', dropdownId: 'pack-edit-flavour-dropdown', storageKey: 'savedFlavours_v2', defaultOptions: DEFAULT_FLAVOUR_OPTIONS, nextFocusId: 'pack-edit-save-btn' });
+        packEditFlavourDropdown = new CustomDropdown({ inputId: 'pack-edit-flavour', dropdownId: 'pack-edit-flavour-dropdown', storageKey: 'savedFlavours_v2', defaultOptions: DEFAULT_FLAVOUR_OPTIONS, nextFocusId: 'pack-edit-save' });
 
         populateCardCountOptions();
         generateCardSlots();
         toggleFlavourField();
+        document.getElementById('regular-pack').addEventListener('keydown', event => {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                const targetId = document.getElementById('regular-pack').value === 'No' ? 'pack-subtype' : 'slot-input-0';
+                document.getElementById(targetId).focus();
+            }
+        });
+        document.getElementById('pack-edit-regular').addEventListener('change', togglePackEditFlavour);
+        document.getElementById('pack-edit-regular').addEventListener('keydown', event => {
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                const targetId = document.getElementById('pack-edit-regular').value === 'No' ? 'pack-edit-flavour' : 'pack-edit-save';
+                document.getElementById(targetId).focus();
+            }
+        });
+        document.getElementById('edit-car-search').addEventListener('keydown', event => {
+            const container = document.getElementById('edit-car-results');
+            const rows = Array.from(container.querySelectorAll('.car-suggestion-row'));
+            const isOpen = !container.classList.contains('hidden');
+            if (event.key === 'Escape' && isOpen) {
+                event.preventDefault(); container.classList.add('hidden');
+            } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && rows.length && isOpen) {
+                event.preventDefault();
+                const step = event.key === 'ArrowDown' ? 1 : -1;
+                moveEditCarSuggestionHighlight(Math.max(0, Math.min(rows.length - 1, editCarSuggestionIndex + step)));
+            } else if (event.key === 'Enter' && rows.length && isOpen) {
+                event.preventDefault();
+                const selected = rows[editCarSuggestionIndex] || rows[0];
+                if (selected && selected._car) {
+                    const car = selected._car;
+                    selectReplacementCar(car.id, car.name, car.rarity, car.rq);
+                }
+            }
+        });
 
-        (async function initApp() {
+async function fetchAllActivePullsForExport() {
+            const rows = [];
+            const pageSize = 1000;
+            let offset = 0;
+            while (true) {
+                const { data, error } = await db.from('pulls')
+                    .select('*')
+                    .or('is_legacy.is.null,is_legacy.eq.false')
+                    .order('created_at', { ascending: true })
+                    .order('id', { ascending: true })
+                    .range(offset, offset + pageSize - 1);
+                if (error) throw new Error(error.message);
+                if (!data || !data.length) break;
+                rows.push(...data);
+                if (data.length < pageSize) break;
+                offset += pageSize;
+            }
+            return rows;
+        }
+
+        function downloadTextFile(content, fileName, mimeType) {
+            const blob = new Blob([content], { type: mimeType });
+            const url = URL.createObjectURL(blob);
+            const anchor = document.createElement('a');
+            anchor.href = url;
+            anchor.download = fileName;
+            document.body.appendChild(anchor);
+            anchor.click();
+            anchor.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+
+        async function exportActivePulls(format) {
+            const normalizedFormat = String(format || '').toLowerCase();
+            if (!['csv', 'json'].includes(normalizedFormat)) return;
+            const buttonId = normalizedFormat === 'csv' ? 'export-csv-btn' : 'export-json-btn';
+            const button = document.getElementById(buttonId);
+            const originalText = button.textContent;
+            button.disabled = true;
+            button.textContent = 'Exporting...';
+            try {
+                const rows = await fetchAllActivePullsForExport();
+                if (!rows.length) { alert('There are no active pulls to export.'); return; }
+                const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+                if (normalizedFormat === 'json') {
+                    downloadTextFile(JSON.stringify(rows, null, 2), `top-drives-pulls-${stamp}.json`, 'application/json;charset=utf-8');
+                } else {
+                    const headers = [...new Set(rows.flatMap(row => Object.keys(row)))];
+                    const escapeCsv = value => {
+                        if (value === null || value === undefined) return '';
+                        const textValue = typeof value === 'object' ? JSON.stringify(value) : String(value);
+                        return /[",\r\n]/.test(textValue) ? `"${textValue.replace(/"/g, '""')}"` : textValue;
+                    };
+                    const csv = [headers.map(escapeCsv).join(','), ...rows.map(row => headers.map(key => escapeCsv(row[key])).join(','))].join('\r\n');
+                    downloadTextFile('\uFEFF' + csv, `top-drives-pulls-${stamp}.csv`, 'text/csv;charset=utf-8');
+                }
+            } catch (error) {
+                alert(`Export failed: ${error.message}`);
+            } finally {
+                button.disabled = false;
+                button.textContent = originalText;
+            }
+        }
+
+                (async function initApp() {
             await collateCarbonFiberInDb();
             await loadPulls();
         })();
