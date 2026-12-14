@@ -1,0 +1,28 @@
+.badge-legendary, .badge-epic, .badge-ultra-rare,
+        .badge-super-rare, .badge-rare, .badge-uncommon, .badge-common {
+            white-space: nowrap;
+            display: inline-block;
+            min-width: 80px;
+            text-align: center;
+        }
+        .rarity-legendary { color: #fbbf24; }
+        .rarity-epic { color: #c084fc; }
+        .rarity-ultra-rare { color: #f87171; }
+        .rarity-super-rare { color: #fde047; }
+        .rarity-rare { color: #60a5fa; }
+        .rarity-uncommon { color: #4ade80; }
+        .rarity-common { color: #9ca3af; }
+
+        .badge-legendary { background-color: rgba(251, 191, 36, 0.15); color: #fbbf24; border: 1px solid rgba(251, 191, 36, 0.4); }
+        .badge-epic { background-color: rgba(192, 132, 252, 0.15); color: #c084fc; border: 1px solid rgba(192, 132, 252, 0.4); }
+        .badge-ultra-rare { background-color: rgba(248, 113, 113, 0.15); color: #f87171; border: 1px solid rgba(248, 113, 113, 0.4); }
+        .badge-super-rare { background-color: rgba(253, 224, 71, 0.15); color: #fde047; border: 1px solid rgba(253, 224, 71, 0.4); }
+        .badge-rare { background-color: rgba(96, 165, 250, 0.15); color: #60a5fa; border: 1px solid rgba(96, 165, 250, 0.4); }
+        .badge-uncommon { background-color: rgba(74, 222, 128, 0.15); color: #4ade80; border: 1px solid rgba(74, 222, 128, 0.4); }
+        .badge-common { background-color: rgba(156, 163, 175, 0.15); color: #9ca3af; border: 1px solid rgba(156, 163, 175, 0.4); }
+
+        .brand-title {
+            background: linear-gradient(135deg, #fbbf24 0%, #f87171 35%, #c084fc 70%, #60a5fa 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
