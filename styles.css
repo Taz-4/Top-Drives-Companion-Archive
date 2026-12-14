@@ -26,3 +26,24 @@
             -webkit-background-clip: text;
             -webkit-text-fill-color: transparent;
         }
+
+/* Full-width dropdown targets and keyboard selection */
+.dropdown-option-row {
+    display: flex;
+    align-items: center;
+    min-height: 2.25rem;
+    width: 100%;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+.dropdown-option-row:hover,
+.dropdown-option-highlight {
+    background-color: rgba(51, 65, 85, 0.9);
+}
+.dropdown-option-highlight {
+    outline: 1px solid rgba(52, 211, 153, 0.65);
+    outline-offset: -1px;
+}
+.dropdown-add-option {
+    color: #34d399;
+}
